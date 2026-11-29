@@ -18,7 +18,8 @@ const productSchema = new mongoose.Schema(
     },
    subCategory: {
   type: String,
-  enum: ["Necklace", "Earring", "Bracelet", "Ring", "Name", "Font", "Colour"],
+  // "Name", "Font", "Colour" kept only so older products still validate
+  enum: ["Necklace", "Earring", "Bracelet", "Anklet", "Ring", "Name", "Font", "Colour"],
   default: null
 },
     images: [String],

@@ -34,6 +34,24 @@ function buildItemsHtml(order) {
     .join("");
 }
 
+function buildTotalsHtml(order, totalLabel) {
+  // Orders created before delivery/fees existed have no subtotal: show a single total.
+  if (order.subtotal === undefined || order.subtotal === null) {
+    return `<p style="font-size:16px; margin:10px 0;"><b>${totalLabel}:</b> ${formatNaira(order.totalAmount)}</p>`;
+  }
+  const delivery = order.deliveryMethod === "pickup"
+    ? "Pickup (free)"
+    : order.deliveryFeePending ? "To be confirmed" : formatNaira(order.deliveryFee);
+  return `
+    <table cellpadding="4" style="font-size:15px; margin:10px 0;">
+      <tr><td>Items:</td><td align="right">${formatNaira(order.subtotal)}</td></tr>
+      <tr><td>Delivery:</td><td align="right">${delivery}</td></tr>
+      ${order.paystackFee ? `<tr><td>Payment processing fee:</td><td align="right">${formatNaira(order.paystackFee)}</td></tr>` : ""}
+      <tr><td><b>${totalLabel}:</b></td><td align="right"><b>${formatNaira(order.totalAmount)}</b></td></tr>
+    </table>
+    ${order.deliveryFeePending ? `<p style="background:#fff7e0; padding:10px; border-radius:6px;">🚚 Our delivery team will contact you shortly with the delivery fee for <b>${escapeHtml(order.deliveryZoneLabel || "your area")}</b>.</p>` : ""}`;
+}
+
 /**
  * Build the order email HTML.
  * `header` and `messageHtml` must already be safe HTML (escape any user data
@@ -53,7 +71,7 @@ function buildOrderEmail({ order, header, messageHtml, totalLabel = "Order Total
       <div style="padding:20px;">
         ${messageHtml}
 
-        <p style="font-size:16px; margin:10px 0;"><b>${totalLabel}:</b> ${formatNaira(order.totalAmount)}</p>
+        ${buildTotalsHtml(order, totalLabel)}
 
         <h3 style="margin-top:30px; border-bottom:1px solid #ddd; padding-bottom:5px;">🛍️ Order Summary</h3>
         <table width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse; margin-top:10px;">
@@ -62,6 +80,7 @@ function buildOrderEmail({ order, header, messageHtml, totalLabel = "Order Total
 
         <h3 style="margin-top:30px; border-bottom:1px solid #ddd; padding-bottom:5px;">📦 Shipping Info</h3>
         <p>
+          ${order.deliveryZoneLabel ? `<b>${order.deliveryMethod === "pickup" ? "Pickup" : "Delivery area"}:</b> ${escapeHtml(order.deliveryZoneLabel)}<br>` : ""}
           <b>Address:</b> ${escapeHtml(order.address)}<br>
           <b>Phone:</b> ${escapeHtml(order.phone)}
         </p>

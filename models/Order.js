@@ -20,6 +20,14 @@ const orderSchema = new mongoose.Schema({
       }
     }
   ],
+  // Price breakdown (totalAmount = subtotal + deliveryFee + paystackFee = what the customer pays)
+  subtotal: { type: Number, min: 0 },
+  deliveryMethod: { type: String, enum: ["pickup", "delivery"], default: "delivery" },
+  deliveryZone: String,        // zone id from config/delivery.js
+  deliveryZoneLabel: String,   // human readable area
+  deliveryFee: { type: Number, default: 0, min: 0 },
+  deliveryFeePending: { type: Boolean, default: false }, // true => team will quote & collect delivery fee
+  paystackFee: { type: Number, default: 0, min: 0 },
   totalAmount: { type: Number, required: true, min: 0 },
   paymentMethod: { type: String, enum: ["paystack", "bank_transfer"], required: true },
   paymentStatus: { type: String, enum: ["pending", "paid"], default: "pending" }, // 💳 Payment

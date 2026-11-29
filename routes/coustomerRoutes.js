@@ -7,6 +7,7 @@ const Product = require("../models/Product");
 const { protect } = require("../middlewares/authMiddleware");
 const { initializePayment, verifyPayment } = require('../config/paystack');
 const { sendMailSafe } = require("../config/mailer");
+const { DELIVERY_ZONES, PICKUP_LABEL, findZone, paystackFeeFor } = require("../config/delivery");
 const { buildOrderEmail } = require("../utils/orderEmail");
 const {
   escapeHtml,
@@ -20,9 +21,10 @@ const {
 
 const router = express.Router();
 
-// Where the shopper's browser is sent after payment, and where Paystack calls back.
-const FRONTEND_URL = (process.env.FRONTEND_URL || 'https://twinkleweetphyn.onrender.com').replace(/\/$/, '');
-const API_BASE_URL = (process.env.API_BASE_URL || 'https://econmmerce-f364.vercel.app').replace(/\/$/, '');
+// Where Paystack returns customers, and where the storefront lives.
+// Override with env vars on the server if the domains ever change.
+const API_URL = (process.env.API_URL || "https://api.twinkleweetphyn.com.ng").replace(/\/$/, "");
+const FRONTEND_URL = (process.env.FRONTEND_URL || "https://twinkleweetphyn.com.ng").replace(/\/$/, "");
 
 const MAX_CART_ITEMS = 50;
 const MAX_QTY_PER_ITEM = 100;
@@ -30,6 +32,11 @@ const MAX_QTY_PER_ITEM = 100;
 function signToken(user) {
   return jwt.sign({ id: user._id }, process.env.JWT_SECRET, { algorithm: 'HS256', expiresIn: '7d' });
 }
+
+// Delivery price list for the checkout page
+router.get('/delivery-zones', (req, res) => {
+  res.json({ pickup: { label: PICKUP_LABEL, fee: 0 }, zones: DELIVERY_ZONES });
+});
 
 // Register
 router.post('/register', async (req, res) => {
@@ -80,15 +87,27 @@ router.post('/checkout', protect, async (req, res) => {
   if (!['paystack', 'bank_transfer'].includes(paymentMethod)) {
     return res.status(400).json({ error: 'Invalid payment method' });
   }
-  if (!isNonEmptyString(address, 500)) {
-    return res.status(400).json({ error: 'Delivery address is required' });
-  }
   if (phone !== undefined && phone !== null && (typeof phone !== 'string' || phone.length > 30)) {
     return res.status(400).json({ error: 'Invalid phone number' });
   }
+  if (address !== undefined && address !== null && (typeof address !== 'string' || address.length > 500)) {
+    return res.status(400).json({ error: 'Invalid address' });
+  }
+
+  // Delivery method / zone
+  const deliveryMethod = req.body.deliveryMethod === 'pickup' ? 'pickup' : 'delivery';
+  let zone = null;
+  if (deliveryMethod === 'delivery') {
+    // Older versions of the storefront don't send a zone: accept the order and
+    // let the delivery team quote the fee, instead of blocking checkout.
+    const legacyClient = req.body.deliveryMethod === undefined && req.body.deliveryZone === undefined;
+    zone = findZone(legacyClient ? 'lagos-other' : req.body.deliveryZone);
+    if (!zone) return res.status(400).json({ error: 'Please choose your delivery area' });
+    if (!isNonEmptyString(address, 500)) return res.status(400).json({ error: 'Delivery address is required' });
+  }
 
   const dbUser = req.user;
-  let totalAmount = 0;
+  let subtotal = 0;
   const orderItems = [];
   const qtyByProduct = new Map(); // so splitting a product across lines can't bypass stock checks
 
@@ -123,7 +142,7 @@ router.post('/checkout', protect, async (req, res) => {
     }
 
     // Price always comes from the database, never from the client
-    totalAmount += product.price * quantity;
+    subtotal += product.price * quantity;
 
     orderItems.push({
       productId: product._id,
@@ -134,13 +153,26 @@ router.post('/checkout', protect, async (req, res) => {
     });
   }
 
+  // ✅ Delivery + Paystack fee (always calculated here, never trusted from the browser)
+  const deliveryFeePending = !!(zone && zone.fee === null);
+  const deliveryFee = zone && zone.fee ? zone.fee : 0;
+  const paystackFee = paymentMethod === 'paystack' ? paystackFeeFor(subtotal + deliveryFee) : 0;
+  const totalAmount = subtotal + deliveryFee + paystackFee;
+
   const order = new Order({
     user: dbUser._id,
     customerName: dbUser.name,
     email: dbUser.email,
-    address: address.trim(),
+    address: deliveryMethod === 'pickup' ? ((address || '').trim() || PICKUP_LABEL) : address.trim(),
     phone: phone ? phone.trim() : undefined,
     items: orderItems,
+    subtotal,
+    deliveryMethod,
+    deliveryZone: zone ? zone.id : 'pickup',
+    deliveryZoneLabel: zone ? zone.label : PICKUP_LABEL,
+    deliveryFee,
+    deliveryFeePending,
+    paystackFee,
     totalAmount,
     paymentMethod,
     paymentStatus: "pending",
@@ -154,8 +186,8 @@ router.post('/checkout', protect, async (req, res) => {
         email: dbUser.email,
         amountKobo: Math.round(totalAmount * 100),
         reference: `order_${order._id}`,
-        callbackUrl: `${API_BASE_URL}/coustomer/verify/${order._id}`,
-        metadata: { orderId: String(order._id) },
+        callbackUrl: `${API_URL}/coustomer/verify/${order._id}`,
+        metadata: { orderId: String(order._id), subtotal, deliveryFee, paystackFee, deliveryMethod },
       });
 
       order.paystackRef = paystackRes.data.reference;
@@ -191,14 +223,14 @@ router.get('/my-orders', protect, async (req, res) => {
 
 // Paystack redirects the shopper here after payment.
 router.get('/verify/:orderId', async (req, res) => {
-  const failed = (reason) => res.redirect(`${FRONTEND_URL}/order-failed.html?reason=${reason}`);
+  const failed = () => res.redirect(`${FRONTEND_URL}/checkout.html?payment=failed`);
 
   try {
     const { orderId } = req.params;
-    if (!isValidObjectId(orderId)) return failed('invalid_order');
+    if (!isValidObjectId(orderId)) return failed();
 
     const order = await Order.findById(orderId);
-    if (!order || order.paymentMethod !== 'paystack') return failed('invalid_order');
+    if (!order || order.paymentMethod !== 'paystack') return failed();
 
     const success = () => res.redirect(`${FRONTEND_URL}/order-success.html?orderId=${order._id}`);
     if (order.paymentStatus === 'paid') return success(); // page refresh: already handled
@@ -207,9 +239,7 @@ router.get('/verify/:orderId', async (req, res) => {
     // ?reference= query string, otherwise someone could pay for a cheap order
     // and reuse that reference to mark an expensive order as paid.
     const expectedRef = order.paystackRef || `order_${order._id}`;
-    if (req.query.reference && req.query.reference !== expectedRef) {
-      return failed('verification_failed');
-    }
+    if (req.query.reference && req.query.reference !== expectedRef) return failed();
 
     const verification = await verifyPayment(expectedRef);
     const tx = verification?.data;
@@ -223,7 +253,7 @@ router.get('/verify/:orderId', async (req, res) => {
       (tx.currency && tx.currency !== 'NGN')
     ) {
       console.warn("⚠️ Payment verification mismatch for order", String(order._id));
-      return failed('verification_failed');
+      return failed();
     }
 
     // Atomic so a double redirect/refresh can't send two emails.
@@ -240,11 +270,11 @@ router.get('/verify/:orderId', async (req, res) => {
         html: buildOrderEmail({
           order: paidOrder,
           header: "🎉 Thank You for Your Order!",
-          totalLabel: "Total Amount",
+          totalLabel: "Total paid",
           messageHtml: `
             <p>Hi <strong>${escapeHtml(paidOrder.customerName)}</strong>,</p>
             <p>Your order <strong>#${paidOrder._id}</strong> has been placed successfully.</p>`,
-          footerNote: `<p style="margin-top:20px;">We’ll notify you when your order is shipped.</p>`,
+          footerNote: `<p style="margin-top:20px;">We’ll notify you when your order is ${paidOrder.deliveryMethod === 'pickup' ? 'ready for pickup' : 'shipped'}.</p>`,
         }),
       });
     }
@@ -252,7 +282,7 @@ router.get('/verify/:orderId', async (req, res) => {
     return success();
   } catch (err) {
     console.error("❌ Paystack verify error:", err.response?.data || err.message);
-    return failed('server_error');
+    return failed();
   }
 });
 

@@ -91,9 +91,9 @@ function parseProductFields(body, { partial }) {
     if (!PRODUCT_CATEGORIES.includes(category)) return { error: "Invalid category" };
     data.category = category;
   }
-  // On edit, a blank sub-category means "leave unchanged"; send "none" to clear it.
-  if (subCategory !== undefined && !(partial && subCategory === "")) {
-    if (subCategory === "" || subCategory === null || subCategory === "null" || subCategory === "none") {
+  // A blank sub-category clears it (the admin form pre-selects the current value).
+  if (subCategory !== undefined) {
+    if (subCategory === "" || subCategory === null || subCategory === "null") {
       data.subCategory = null;
     } else if (PRODUCT_SUBCATEGORIES.includes(subCategory)) {
       data.subCategory = subCategory;

@@ -1,296 +1,270 @@
-// routes/authRoutes.js
+// routes/coustomerRoutes.js
 const express = require('express');
 const jwt = require('jsonwebtoken');
 const User = require('../models/User');
-const router = express.Router();
-const { protect, protectAdmin } = require("../middlewares/authMiddleware");
 const Order = require('../models/Order');
-const { initializePayment, verifyPayment } = require('../config/paystack');
 const Product = require("../models/Product");
-const axios = require("axios");
-//const sendMail = require("../config/mailer");
-const { sendMail } = require("../config/mailer"); 
+const { protect } = require("../middlewares/authMiddleware");
+const { initializePayment, verifyPayment } = require('../config/paystack');
+const { sendMailSafe } = require("../config/mailer");
+const { buildOrderEmail } = require("../utils/orderEmail");
+const {
+  escapeHtml,
+  isValidObjectId,
+  isNonEmptyString,
+  isValidEmail,
+  normalizeEmail,
+  CASE_INSENSITIVE,
+  publicUser,
+} = require("../utils/security");
 
+const router = express.Router();
 
+// Where the shopper's browser is sent after payment, and where Paystack calls back.
+const FRONTEND_URL = (process.env.FRONTEND_URL || 'https://twinkleweetphyn.onrender.com').replace(/\/$/, '');
+const API_BASE_URL = (process.env.API_BASE_URL || 'https://econmmerce-f364.vercel.app').replace(/\/$/, '');
+
+const MAX_CART_ITEMS = 50;
+const MAX_QTY_PER_ITEM = 100;
+
+function signToken(user) {
+  return jwt.sign({ id: user._id }, process.env.JWT_SECRET, { algorithm: 'HS256', expiresIn: '7d' });
+}
 
 // Register
 router.post('/register', async (req, res) => {
-    const { name, email, password } = req.body;
-    try {
-        let user = await User.findOne({ email });
-        if (user) return res.status(400).json({ error: 'Email already exists' });
+  const { name, email, password } = req.body || {};
 
-        user = new User({ name, email, password });
-        await user.save();
+  if (!isNonEmptyString(name, 100)) return res.status(400).json({ error: 'Name is required' });
+  if (!isValidEmail(email)) return res.status(400).json({ error: 'A valid email is required' });
+  if (typeof password !== 'string' || password.length < 8 || password.length > 128) {
+    return res.status(400).json({ error: 'Password must be 8-128 characters' });
+  }
 
-        const token = jwt.sign({ id: user._id }, process.env.JWT_SECRET, { expiresIn: '7d' });
-        res.json({ token, user });
-    } catch (err) {
-        res.status(500).json({ error: err.message });
-    }
+  const cleanEmail = normalizeEmail(email);
+  const existing = await User.findOne({ email: cleanEmail }).collation(CASE_INSENSITIVE);
+  if (existing) return res.status(400).json({ error: 'Email already exists' });
+
+  // role is never taken from the request: always "customer"
+  const user = new User({ name: name.trim(), email: cleanEmail, password });
+  await user.save();
+
+  res.json({ token: signToken(user), user: publicUser(user) });
 });
 
 // Login
 router.post('/login', async (req, res) => {
-    const { email, password } = req.body;
-    try {
-        const user = await User.findOne({ email });
-        if (!user || !(await user.comparePassword(password))) {
-            return res.status(400).json({ error: 'Invalid credentials' });
-        }
+  const { email, password } = req.body || {};
+  if (typeof email !== 'string' || typeof password !== 'string') {
+    return res.status(400).json({ error: 'Invalid credentials' });
+  }
 
-        const token = jwt.sign({ id: user._id }, process.env.JWT_SECRET, { expiresIn: '7d' });
-        res.json({ token, user });
-    } catch (err) {
-        res.status(500).json({ error: err.message });
-    }
+  const user = await User.findOne({ email: email.trim() }).collation(CASE_INSENSITIVE);
+  if (!user || !(await user.comparePassword(password))) {
+    return res.status(400).json({ error: 'Invalid credentials' });
+  }
+
+  res.json({ token: signToken(user), user: publicUser(user) });
 });
 
-
-// routes/authRoutes.js (inside checkout route)
+// Checkout
 router.post('/checkout', protect, async (req, res) => {
-  try {
-    const { address, phone, items, paymentMethod } = req.body;
+  const { address, phone, items, paymentMethod } = req.body || {};
 
-    console.log("📦 Checkout Payload:", JSON.stringify(req.body, null, 2));
+  if (!Array.isArray(items) || items.length === 0) {
+    return res.status(400).json({ error: 'Cart is empty' });
+  }
+  if (items.length > MAX_CART_ITEMS) {
+    return res.status(400).json({ error: 'Too many items in cart' });
+  }
+  if (!['paystack', 'bank_transfer'].includes(paymentMethod)) {
+    return res.status(400).json({ error: 'Invalid payment method' });
+  }
+  if (!isNonEmptyString(address, 500)) {
+    return res.status(400).json({ error: 'Delivery address is required' });
+  }
+  if (phone !== undefined && phone !== null && (typeof phone !== 'string' || phone.length > 30)) {
+    return res.status(400).json({ error: 'Invalid phone number' });
+  }
 
-    if (!items || items.length === 0) {
-      return res.status(400).json({ error: 'Cart is empty' });
+  const dbUser = req.user;
+  let totalAmount = 0;
+  const orderItems = [];
+  const qtyByProduct = new Map(); // so splitting a product across lines can't bypass stock checks
+
+  for (const item of items) {
+    if (!item || !isValidObjectId(item.productId)) {
+      return res.status(400).json({ error: 'Invalid product in cart' });
+    }
+    const quantity = Number(item.quantity);
+    if (!Number.isInteger(quantity) || quantity < 1 || quantity > MAX_QTY_PER_ITEM) {
+      return res.status(400).json({ error: 'Invalid quantity in cart' });
     }
 
-    const dbUser = req.user;
-    let totalAmount = 0;
-
-    // Map items with per-item customization
-    const orderItems = [];
-for (let item of items) {
-  const product = await Product.findById(item.productId);
-  if (!product) {
-    return res.status(404).json({ error: `Product ${item.name} not found` });
-  }
-
-  if (product.stock < item.quantity) {
-    return res.status(400).json({ error: `Not enough stock for ${item.name}` });
-  }
-
-  let customization = undefined;
-  // ✅ allow any category containing "customized" to require customization
-  if (/customized/i.test(product.category)) {
-    if (!item.customization?.customName || !item.customization?.font || !item.customization?.color) {
-      return res.status(400).json({ error: `Customization details required for ${item.name}` });
+    const product = await Product.findById(item.productId);
+    if (!product) {
+      return res.status(404).json({ error: 'A product in your cart is no longer available' });
     }
-    customization = {
-      customName: item.customization.customName,
-      font: item.customization.font,
-      color: item.customization.color
-    
-    };
-  }
 
-  totalAmount += product.price * item.quantity;
+    const requested = (qtyByProduct.get(String(product._id)) || 0) + quantity;
+    qtyByProduct.set(String(product._id), requested);
+    if (product.stock < requested) {
+      return res.status(400).json({ error: `Not enough stock for ${product.name}` });
+    }
 
-  orderItems.push({
-    productId: product._id,
-    name: product.name,
-    price: product.price,
-    quantity: item.quantity,
-    customization // ✅ now saved into DB
-  });
-}
+    let customization;
+    // ✅ any category containing "customized" requires customization
+    if (/customized/i.test(product.category)) {
+      const c = item.customization || {};
+      if (!isNonEmptyString(c.customName, 100) || !isNonEmptyString(c.font, 100) || !isNonEmptyString(c.color, 100)) {
+        return res.status(400).json({ error: `Customization details required for ${product.name}` });
+      }
+      customization = { customName: c.customName.trim(), font: c.font.trim(), color: c.color.trim() };
+    }
 
+    // Price always comes from the database, never from the client
+    totalAmount += product.price * quantity;
 
-    // ✅ Create order
-    const order = new Order({
-      user: dbUser._id,
-      customerName: dbUser.name,
-      email: dbUser.email,
-      address,
-      phone,
-      items: orderItems,
-      totalAmount,
-      paymentMethod,
-      paymentStatus: "pending",
-      status: "Pending"
+    orderItems.push({
+      productId: product._id,
+      name: product.name,
+      price: product.price,
+      quantity,
+      customization,
     });
+  }
 
-    await order.save();
+  const order = new Order({
+    user: dbUser._id,
+    customerName: dbUser.name,
+    email: dbUser.email,
+    address: address.trim(),
+    phone: phone ? phone.trim() : undefined,
+    items: orderItems,
+    totalAmount,
+    paymentMethod,
+    paymentStatus: "pending",
+    status: "Pending",
+  });
+  await order.save();
 
-    // ✅ Paystack flow
-    if (paymentMethod === 'paystack') {
-      const paystackRes = await axios.post(
-        'https://api.paystack.co/transaction/initialize',
-        {
-          email: dbUser.email,
-          amount: totalAmount * 100,
-          reference: `order_${order._id}`,
-          callback_url: `https://econmmerce-f364.vercel.app/coustomer/verify/${order._id}`
-        },
-        { headers: { Authorization: `Bearer ${process.env.PAYSTACK_SECRET_KEY}` } }
-      );
+  if (paymentMethod === 'paystack') {
+    try {
+      const paystackRes = await initializePayment({
+        email: dbUser.email,
+        amountKobo: Math.round(totalAmount * 100),
+        reference: `order_${order._id}`,
+        callbackUrl: `${API_BASE_URL}/coustomer/verify/${order._id}`,
+        metadata: { orderId: String(order._id) },
+      });
 
-      order.paystackRef = paystackRes.data.data.reference;
+      order.paystackRef = paystackRes.data.reference;
       await order.save();
 
-      return res.json({ paymentUrl: paystackRes.data.data.authorization_url });
+      return res.json({ paymentUrl: paystackRes.data.authorization_url });
+    } catch (err) {
+      console.error("❌ Paystack init error:", err.response?.data || err.message);
+      return res.status(502).json({ error: 'Could not start payment, please try again' });
+    }
+  }
+
+  // Bank transfer flow
+  return res.json({
+    message: 'Please transfer the amount to the account below',
+    orderId: order._id,
+    bankDetails: {
+      bankName: 'Opay',
+      accountNumber: '6104896244',
+      accountName: 'TWINKLEWEETPHYN',
+      amount: totalAmount,
+    },
+  });
+});
+
+// My orders
+router.get('/my-orders', protect, async (req, res) => {
+  const orders = await Order.find({ user: req.user._id })
+    .sort({ createdAt: -1 })
+    .populate('items.productId', 'name images price');
+  res.json(orders);
+});
+
+// Paystack redirects the shopper here after payment.
+router.get('/verify/:orderId', async (req, res) => {
+  const failed = (reason) => res.redirect(`${FRONTEND_URL}/order-failed.html?reason=${reason}`);
+
+  try {
+    const { orderId } = req.params;
+    if (!isValidObjectId(orderId)) return failed('invalid_order');
+
+    const order = await Order.findById(orderId);
+    if (!order || order.paymentMethod !== 'paystack') return failed('invalid_order');
+
+    const success = () => res.redirect(`${FRONTEND_URL}/order-success.html?orderId=${order._id}`);
+    if (order.paymentStatus === 'paid') return success(); // page refresh: already handled
+
+    // ✅ Always verify the reference that belongs to THIS order. Never trust the
+    // ?reference= query string, otherwise someone could pay for a cheap order
+    // and reuse that reference to mark an expensive order as paid.
+    const expectedRef = order.paystackRef || `order_${order._id}`;
+    if (req.query.reference && req.query.reference !== expectedRef) {
+      return failed('verification_failed');
     }
 
-    // ✅ Bank transfer flow
-    if (paymentMethod === 'bank_transfer') {
-      return res.json({
-        message: 'Please transfer the amount to the account below',
-        bankDetails: {
-          bankName: 'Opay',
-          accountNumber: '6104896244',
-          accountName: 'TWINKLEWEETPHYN',
-          amount: totalAmount
-        }
+    const verification = await verifyPayment(expectedRef);
+    const tx = verification?.data;
+    const expectedKobo = Math.round(order.totalAmount * 100);
+
+    if (
+      !verification?.status ||
+      tx?.status !== 'success' ||
+      tx.reference !== expectedRef ||
+      Number(tx.amount) !== expectedKobo ||
+      (tx.currency && tx.currency !== 'NGN')
+    ) {
+      console.warn("⚠️ Payment verification mismatch for order", String(order._id));
+      return failed('verification_failed');
+    }
+
+    // Atomic so a double redirect/refresh can't send two emails.
+    const paidOrder = await Order.findOneAndUpdate(
+      { _id: order._id, paymentStatus: 'pending' },
+      { $set: { paymentStatus: 'paid', paystackRef: expectedRef } },
+      { new: true }
+    ).populate("items.productId", "name images");
+
+    if (paidOrder) {
+      sendMailSafe({
+        to: paidOrder.email,
+        subject: "✅ Order Placed Successfully",
+        html: buildOrderEmail({
+          order: paidOrder,
+          header: "🎉 Thank You for Your Order!",
+          totalLabel: "Total Amount",
+          messageHtml: `
+            <p>Hi <strong>${escapeHtml(paidOrder.customerName)}</strong>,</p>
+            <p>Your order <strong>#${paidOrder._id}</strong> has been placed successfully.</p>`,
+          footerNote: `<p style="margin-top:20px;">We’ll notify you when your order is shipped.</p>`,
+        }),
       });
     }
 
-  } catch (err) {
-    console.error("❌ Checkout error:", err);
-    res.status(500).json({ error: 'Checkout error' });
-  }
-});
-
-
-
-// routes/orderRoutes.js
-router.get('/my-orders', protect, async (req, res) => {
-  try {
-    const orders = await Order.find({ user: req.user._id })
-      .sort({ createdAt: -1 })
-      .populate('items.productId', 'name images price'); 
-      // 👆 populate product name, images, price
-
-    res.json(orders);
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: err.message });
-  }
-});
-
-
-
-
-router.get('/verify/:orderId', async (req, res) => {
-  try {
-    const { orderId } = req.params;
-    const { reference } = req.query;
-
-    const verification = await verifyPayment(reference);
-
-    if (verification.data.status === 'success') {
-      const order = await Order.findById(orderId)
-        .populate("user")
-        .populate("items.productId", "name images");
-
-      if (order) {
-        order.paymentStatus = 'paid';
-        order.paystackRef = reference;
-        await order.save();
-
-        // ✅ Build product rows
-        const itemsHtml = order.items.map(item => `
-          <tr style="border-bottom:1px solid #eee;">
-            <td style="padding:10px; text-align:center;">
-              <img src="${item.productId?.images?.[0] || 'https://via.placeholder.com/80'}" 
-                   alt="${item.name}" width="80" 
-                   style="border-radius:6px;"/>
-            </td>
-            <td style="padding:10px; text-align:left;">
-              <strong>${item.name}</strong><br>
-              Qty: ${item.quantity}<br>
-              ₦${item.price.toLocaleString()}
-              ${item.customization ? `
-                <br><small style="color:#555;">
-                  <b>Customization:</b> ${item.customization.customName} | 
-                  Font: ${item.customization.font} | 
-                  Color: ${item.customization.color}
-                </small>
-              ` : ""}
-            </td>
-          </tr>
-        `).join("");
-
-        // ✅ Send beautiful email with logo
-        await sendMail({
-          to: order.email,
-          subject: "✅ Order Placed Successfully",
-          html: `
-            <div style="font-family:Arial,sans-serif; max-width:600px; margin:auto; border:1px solid #eee; border-radius:10px; overflow:hidden;">
-              
-              <!-- Logo Section -->
-              <div style="background:#f9f9f9; padding:20px; text-align:center;">
-                <img src="https://res.cloudinary.com/dtuvdlurv/image/upload/v1758367499/ecommerce-products/tiyvojgkqhcujnjiazlf.png" alt="My Store Logo" width="150" style="max-width:150px;">
-              </div>
-
-              <!-- Header -->
-              <div style="background:#4CAF50; color:white; padding:20px; text-align:center;">
-                <h2 style="margin:0;">🎉 Thank You for Your Order!</h2>
-              </div>
-
-              <!-- Body -->
-              <div style="padding:20px;">
-                <p>Hi <strong>${order.customerName}</strong>,</p>
-                <p>Your order <strong>#${order._id}</strong> has been placed successfully.</p>
-
-                <p style="font-size:16px; margin:10px 0;">
-                  <b>Total Amount:</b> ₦${order.totalAmount.toLocaleString()}
-                </p>
-
-                <!-- Order Items -->
-                <h3 style="margin-top:30px; border-bottom:1px solid #ddd; padding-bottom:5px;">🛍️ Order Summary</h3>
-                <table width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse; margin-top:10px;">
-                  ${itemsHtml}
-                </table>
-
-                <!-- Shipping Info -->
-                <h3 style="margin-top:30px; border-bottom:1px solid #ddd; padding-bottom:5px;">📦 Shipping Info</h3>
-                <p>
-                  <b>Address:</b> ${order.address}<br>
-                  <b>Phone:</b> ${order.phone}
-                </p>
-
-                <!-- Footer -->
-                <p style="margin-top:20px;">We’ll notify you when your order is shipped.</p>
-                <p style="margin-top:30px; font-size:14px; color:#777;">
-                  Best regards,<br><b>Twinkleweetphyn  Team</b>
-                </p>
-              </div>
-            </div>
-          `
-        });
-      }
-
-      return res.redirect(`https://twinkleweetphyn.onrender.com/order-success.html?orderId=${orderId}`);
-    }
-
-    res.redirect(`/order-failed.html?reason=verification_failed`);
+    return success();
   } catch (err) {
     console.error("❌ Paystack verify error:", err.response?.data || err.message);
-    res.redirect(`/order-failed.html?reason=server_error`);
+    return failed('server_error');
   }
 });
-
-
 
 // Get one order by ID (customer must own it)
 router.get('/orders/:id', protect, async (req, res) => {
-  try {
-    const order = await Order.findOne({
-      _id: req.params.id,
-      user: req.user._id
-    }).populate("items.productId", "name images price");
+  if (!isValidObjectId(req.params.id)) return res.status(404).json({ error: "Order not found" });
 
-    if (!order) return res.status(404).json({ error: "Order not found" });
+  const order = await Order.findOne({ _id: req.params.id, user: req.user._id })
+    .populate("items.productId", "name images price");
 
-    res.json(order);
-  } catch (err) {
-    console.error("❌ Get order error:", err);
-    res.status(500).json({ error: "Server error" });
-  }
+  if (!order) return res.status(404).json({ error: "Order not found" });
+  res.json(order);
 });
-
 
 module.exports = router;

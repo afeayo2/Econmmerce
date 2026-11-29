@@ -1,465 +1,386 @@
 const express = require('express');
-const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
+const multer = require("multer");
+const { Parser } = require("json2csv"); // for CSV export
 const User = require('../models/User');
 const Order = require("../models/Order");
-//const protectAdmin = require("../middlewares/authMiddleware");
-const { sendMail } = require("../config/mailer"); // custom mail utility
-const { Parser } = require("json2csv"); // for CSV export
-const multer = require("multer");
 const Product = require("../models/Product");
-const { protect, protectAdmin } = require("../middlewares/authMiddleware");
-const { storage } = require("../config/cloudinary");
-const cloudinary = require("cloudinary").v2;
+const { protectAdmin } = require("../middlewares/authMiddleware");
+const { sendMailSafe } = require("../config/mailer");
+const { storage, cloudinary } = require("../config/cloudinary");
+const { buildOrderEmail } = require("../utils/orderEmail");
+const {
+  escapeHtml,
+  isValidObjectId,
+  isNonEmptyString,
+  isValidEmail,
+  normalizeEmail,
+  CASE_INSENSITIVE,
+  csvSafe,
+} = require("../utils/security");
 
 const router = express.Router();
 
-// ✅ File filter for images only
+// ✅ Images only, max 5MB each
+const ALLOWED_IMAGE_TYPES = ["image/jpeg", "image/png", "image/webp"];
 const fileFilter = (req, file, cb) => {
-  if (file.mimetype.startsWith("image/")) {
-    cb(null, true);
-  } else {
-    cb(new Error("Only image uploads are allowed (jpg, jpeg, png, webp)"), false);
-  }
+  if (ALLOWED_IMAGE_TYPES.includes(file.mimetype)) return cb(null, true);
+  const err = new Error("Only image uploads are allowed (jpg, jpeg, png, webp)");
+  err.status = 400;
+  err.expose = true;
+  cb(err, false);
 };
 
-const upload = multer({ storage, fileFilter });
+const upload = multer({ storage, fileFilter, limits: { fileSize: 5 * 1024 * 1024, files: 5 } });
 
+const ORDER_STATUSES = ["Pending", "Confirmed", "Shipped", "Delivered", "Cancelled"];
+const PAYMENT_STATUSES = ["pending", "paid"];
+const PRODUCT_CATEGORIES = Product.schema.path("category").enumValues;
+const PRODUCT_SUBCATEGORIES = Product.schema.path("subCategory").enumValues;
 
+function rejectBadId(req, res, next) {
+  if (!isValidObjectId(req.params.id)) return res.status(400).json({ error: "Invalid ID" });
+  next();
+}
 
+// Cloudinary URLs look like .../image/upload/<transformations>/v123/folder/name.jpg
+// The public_id is "folder/name" (folder included), without the extension.
+function cloudinaryPublicId(url) {
+  if (typeof url !== "string") return null;
+  const match = url.match(/\/upload\/(?:.*?\/)?v\d+\/(.+)\.[a-z0-9]+$/i)
+    || url.match(/\/upload\/(.+)\.[a-z0-9]+$/i);
+  return match ? match[1] : null;
+}
 
-// Admin Registration (One-time setup)
-
-router.post('/register-admin', async (req, res) => {
-    const { name, email, password } = req.body;
+async function deleteImages(urls) {
+  await Promise.all((urls || []).map(async (url) => {
+    const publicId = cloudinaryPublicId(url);
+    if (!publicId) return;
     try {
-        const exists = await User.findOne({ email });
-        if (exists) return res.status(400).json({ error: 'Admin already exists' });
-
-        const admin = new User({ name, email, password, role: 'admin' });
-        await admin.save();
-        res.json({ message: 'Admin registered successfully' });
+      await cloudinary.uploader.destroy(publicId);
     } catch (err) {
-        res.status(500).json({ error: err.message });
+      console.error("⚠️ Cloudinary delete failed:", publicId, err.message);
     }
+  }));
+}
+
+// Validates product fields; returns { error } or { data } with only allowed keys.
+function parseProductFields(body, { partial }) {
+  const data = {};
+  const { name, description, price, stock, category, subCategory } = body || {};
+
+  if (name !== undefined && name !== "") {
+    if (!isNonEmptyString(name, 200)) return { error: "Invalid name" };
+    data.name = name.trim();
+  }
+  if (description !== undefined) {
+    if (typeof description !== "string" || description.length > 5000) return { error: "Invalid description" };
+    data.description = description;
+  }
+  if (price !== undefined && price !== "") {
+    const p = Number(price);
+    if (!Number.isFinite(p) || p < 0) return { error: "Price must be a positive number" };
+    data.price = p;
+  }
+  if (stock !== undefined && stock !== "") {
+    const s = Number(stock);
+    if (!Number.isInteger(s) || s < 0) return { error: "Stock must be a whole number (0 or more)" };
+    data.stock = s;
+  }
+  if (category !== undefined && category !== "") {
+    if (!PRODUCT_CATEGORIES.includes(category)) return { error: "Invalid category" };
+    data.category = category;
+  }
+  // On edit, a blank sub-category means "leave unchanged"; send "none" to clear it.
+  if (subCategory !== undefined && !(partial && subCategory === "")) {
+    if (subCategory === "" || subCategory === null || subCategory === "null" || subCategory === "none") {
+      data.subCategory = null;
+    } else if (PRODUCT_SUBCATEGORIES.includes(subCategory)) {
+      data.subCategory = subCategory;
+    } else {
+      return { error: "Invalid sub-category" };
+    }
+  }
+
+  if (!partial && (data.name === undefined || data.price === undefined || data.category === undefined)) {
+    return { error: "Name, price, and category are required" };
+  }
+  return { data };
+}
+
+// ===== AUTH =====
+
+// Admin registration.
+// The very first admin can register without a token (one-time setup).
+// After that, only a logged-in admin can create more admins.
+router.post('/register-admin', async (req, res, next) => {
+  const adminCount = await User.countDocuments({ role: 'admin' });
+  if (adminCount === 0) return next();
+  return protectAdmin(req, res, next);
+}, async (req, res) => {
+  const { name, email, password } = req.body || {};
+
+  if (!isNonEmptyString(name, 100)) return res.status(400).json({ error: 'Name is required' });
+  if (!isValidEmail(email)) return res.status(400).json({ error: 'A valid email is required' });
+  if (typeof password !== 'string' || password.length < 10 || password.length > 128) {
+    return res.status(400).json({ error: 'Admin password must be 10-128 characters' });
+  }
+
+  const cleanEmail = normalizeEmail(email);
+  const exists = await User.findOne({ email: cleanEmail }).collation(CASE_INSENSITIVE);
+  if (exists) return res.status(400).json({ error: 'A user with this email already exists' });
+
+  const admin = new User({ name: name.trim(), email: cleanEmail, password, role: 'admin' });
+  await admin.save();
+  res.json({ message: 'Admin registered successfully' });
 });
 
-// Login
+// Admin login (customers can't get an admin session here)
 router.post('/login', async (req, res) => {
-    const { email, password } = req.body;
-    try {
-        const user = await User.findOne({ email });
-        if (!user) return res.status(400).json({ error: 'Invalid credentials' });
+  const { email, password } = req.body || {};
+  if (typeof email !== 'string' || typeof password !== 'string') {
+    return res.status(400).json({ error: 'Invalid credentials' });
+  }
 
-        const isMatch = await bcrypt.compare(password, user.password);
-        if (!isMatch) return res.status(400).json({ error: 'Invalid credentials' });
+  const user = await User.findOne({ email: email.trim() }).collation(CASE_INSENSITIVE);
+  if (!user || user.role !== 'admin' || !(await user.comparePassword(password))) {
+    return res.status(400).json({ error: 'Invalid credentials' });
+  }
 
-        const token = jwt.sign({ id: user._id, role: user.role }, process.env.JWT_SECRET, { expiresIn: '1d' });
-        res.json({ token});
-    } catch (err) {
-        res.status(500).json({ error: err.message });
-    }
+  const token = jwt.sign(
+    { id: user._id, role: user.role },
+    process.env.JWT_SECRET,
+    { algorithm: 'HS256', expiresIn: '1d' }
+  );
+  res.json({ token });
 });
-
-
-
 
 // ===== ORDERS MANAGEMENT =====
 
-// Get all orders (Admin only)
+// Get all orders
 router.get("/orders", protectAdmin, async (req, res) => {
-  try {
-    const orders = await Order.find()
-      .populate("user", "name email")
-      .populate("items.productId", "name images category")
-      .sort({ createdAt: -1 });
-
-    res.json(orders);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
+  const orders = await Order.find()
+    .populate("user", "name email")
+    .populate("items.productId", "name images category")
+    .sort({ createdAt: -1 });
+  res.json(orders);
 });
 
-
 // ✅ Update order status (approve payment / update shipping)
-// ✅ Update order status (approve payment / update shipping)
-router.put("/orders/:id", protectAdmin, async (req, res) => {
-  try {
-    console.log("🟢 Update Order Request:", req.params.id, req.body);
+router.put("/orders/:id", protectAdmin, rejectBadId, async (req, res) => {
+  const { status, paymentStatus, shipping } = req.body || {};
 
-    const { status, paymentStatus, shipping } = req.body;
-    const order = await Order.findById(req.params.id)
-      .populate("user", "email name")
-      .populate("items.productId", "name images");
-
-    if (!order) return res.status(404).json({ message: "Order not found" });
-
-    if (status) {
-      order.status = status;
-      console.log("🔹 Updated order status:", status);
+  if (status !== undefined && !ORDER_STATUSES.includes(status)) {
+    return res.status(400).json({ error: "Invalid order status" });
+  }
+  if (paymentStatus !== undefined && !PAYMENT_STATUSES.includes(paymentStatus)) {
+    return res.status(400).json({ error: "Invalid payment status" });
+  }
+  let cleanShipping;
+  if (shipping !== undefined && shipping !== null) {
+    if (typeof shipping !== "object" || Array.isArray(shipping)) {
+      return res.status(400).json({ error: "Invalid shipping details" });
     }
-    if (paymentStatus) {
-      order.paymentStatus = paymentStatus;
-      console.log("🔹 Updated payment status:", paymentStatus);
-    }
-    if (shipping) {
-      order.shipping = shipping;
-      console.log("🔹 Updated shipping:", shipping);
-    }
-
-    await order.save();
-    console.log("✅ Saved order:", order._id);
-
-    // ✉️ Send lifecycle emails
-    const recipient = order.user?.email || order.email;
-    if (recipient) {
-      let subject = "Order Update";
-      let header = "Order Update";
-      let message = `Your order <b>#${order._id}</b> is now <b>${order.status}</b>.`;
-
-      switch (order.status) {
-        case "Confirmed":
-          subject = "✅ Order Confirmed";
-          header = "Your Order is Confirmed 🎉";
-          message = `Hi ${order.user?.name || order.customerName || "Customer"},<br>
-          Your order <b>#${order._id}</b> has been confirmed.`;
-          break;
-
-        case "Shipped":
-          subject = "📦 Order Shipped";
-          header = "Your Order is on the Way 🚚";
-          message = `Hi ${order.user?.name || order.customerName || "Customer"},<br>
-          Your order <b>#${order._id}</b> has been shipped via 
-          <b>${order.shipping?.courier || "our courier"}</b>.<br>
-          Tracking No: <b>${order.shipping?.trackingNo || "N/A"}</b>.`;
-          break;
-
-        case "Delivered":
-          subject = "🎊 Order Delivered";
-          header = "Your Order has Arrived!";
-          message = `Hi ${order.user?.name || order.customerName || "Customer"},<br>
-          Your order <b>#${order._id}</b> has been delivered.<br>
-          Thank you for shopping with us 💖`;
-          break;
-
-        case "Cancelled":
-          subject = "⚠️ Order Cancelled";
-          header = "Order Cancelled";
-          message = `Hi ${order.user?.name || order.customerName || "Customer"},<br>
-          Unfortunately, your order <b>#${order._id}</b> has been cancelled.`;
-          break;
+    cleanShipping = {};
+    for (const key of ["courier", "trackingNo", "note"]) {
+      if (shipping[key] === undefined || shipping[key] === null) continue;
+      if (typeof shipping[key] !== "string" || shipping[key].length > 500) {
+        return res.status(400).json({ error: `Invalid shipping ${key}` });
       }
+      cleanShipping[key] = shipping[key];
+    }
+    if (shipping.estimatedDelivery) {
+      const d = new Date(shipping.estimatedDelivery);
+      if (Number.isNaN(d.getTime())) return res.status(400).json({ error: "Invalid delivery date" });
+      cleanShipping.estimatedDelivery = d;
+    }
+  }
 
-      // Build items table
-      const itemsHtml = order.items.map(item => `
-        <tr style="border-bottom:1px solid #eee;">
-          <td style="padding:10px; text-align:center;">
-            <img src="${item.productId?.images?.[0] || 'https://via.placeholder.com/80'}" 
-                 alt="${item.name}" width="80" style="border-radius:6px;"/>
-          </td>
-          <td style="padding:10px; text-align:left;">
-            <strong>${item.name}</strong><br>
-            Qty: ${item.quantity}<br>
-            ₦${item.price.toLocaleString()}
-            ${item.customization ? `
-              <br><small style="color:#555;">
-                <b>Customization:</b> ${item.customization.customName} | 
-                Font: ${item.customization.font} | 
-                Color: ${item.customization.color}
-              </small>
-            ` : ""}
-          </td>
-        </tr>
-      `).join("");
+  const order = await Order.findById(req.params.id)
+    .populate("user", "email name")
+    .populate("items.productId", "name images");
+  if (!order) return res.status(404).json({ message: "Order not found" });
 
-      // ✨ Beautiful Email with Logo + Status
-      await sendMail({
-        to: recipient,
-        subject,
-        html: `
-          <div style="font-family:Arial,sans-serif; max-width:600px; margin:auto; border:1px solid #eee; border-radius:10px; overflow:hidden;">
-            
-            <!-- Logo -->
-            <div style="background:#f9f9f9; padding:20px; text-align:center;">
-              <img src="https://res.cloudinary.com/dtuvdlurv/image/upload/v1758367499/ecommerce-products/tiyvojgkqhcujnjiazlf.png" alt="My Store Logo" width="150" style="max-width:150px;">
-            </div>
+  if (status) order.status = status;
+  if (paymentStatus) order.paymentStatus = paymentStatus;
+  if (cleanShipping) order.shipping = cleanShipping;
 
-            <!-- Header -->
-            <div style="background:#4CAF50; color:white; padding:20px; text-align:center;">
-              <h2 style="margin:0;">${header}</h2>
-            </div>
+  await order.save();
 
-            <!-- Body -->
-            <div style="padding:20px;">
-              <p>${message}</p>
+  // ✉️ Lifecycle email (sent in the background; a mail failure won't fail the update)
+  const recipient = order.user?.email || order.email;
+  if (recipient) {
+    const name = escapeHtml(order.user?.name || order.customerName || "Customer");
+    const id = order._id;
+    let subject = "Order Update";
+    let header = "Order Update";
+    let message = `Your order <b>#${id}</b> is now <b>${escapeHtml(order.status)}</b>.`;
 
-              <p><b>Order Total:</b> ₦${order.totalAmount.toLocaleString()}</p>
-
-              <!-- Items -->
-              <h3 style="margin-top:30px; border-bottom:1px solid #ddd; padding-bottom:5px;">🛍️ Order Summary</h3>
-              <table width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse; margin-top:10px;">
-                ${itemsHtml}
-              </table>
-
-              <!-- Shipping Info -->
-              <h3 style="margin-top:30px; border-bottom:1px solid #ddd; padding-bottom:5px;">📦 Shipping Info</h3>
-              <p>
-                <b>Address:</b> ${order.address}<br>
-                <b>Phone:</b> ${order.phone}
-              </p>
-
-              <!-- Footer -->
-              <p style="margin-top:30px; font-size:14px; color:#777;">
-                Best regards,<br><b>Twinkleweetphyn Team</b>
-              </p>
-            </div>
-          </div>
-        `
-      });
-
-      console.log("📧 Email sent to:", recipient);
-    } else {
-      console.warn("⚠️ No recipient email found for order:", order._id);
+    switch (order.status) {
+      case "Confirmed":
+        subject = "✅ Order Confirmed";
+        header = "Your Order is Confirmed 🎉";
+        message = `Hi ${name},<br>Your order <b>#${id}</b> has been confirmed.`;
+        break;
+      case "Shipped":
+        subject = "📦 Order Shipped";
+        header = "Your Order is on the Way 🚚";
+        message = `Hi ${name},<br>
+          Your order <b>#${id}</b> has been shipped via
+          <b>${escapeHtml(order.shipping?.courier || "our courier")}</b>.<br>
+          Tracking No: <b>${escapeHtml(order.shipping?.trackingNo || "N/A")}</b>.`;
+        break;
+      case "Delivered":
+        subject = "🎊 Order Delivered";
+        header = "Your Order has Arrived!";
+        message = `Hi ${name},<br>
+          Your order <b>#${id}</b> has been delivered.<br>
+          Thank you for shopping with us 💖`;
+        break;
+      case "Cancelled":
+        subject = "⚠️ Order Cancelled";
+        header = "Order Cancelled";
+        message = `Hi ${name},<br>Unfortunately, your order <b>#${id}</b> has been cancelled.`;
+        break;
     }
 
-    res.json(order);
-  } catch (err) {
-    console.error("❌ Admin update order error:", err);
-    res.status(500).json({ error: err.message });
+    sendMailSafe({
+      to: recipient,
+      subject,
+      html: buildOrderEmail({ order, header, messageHtml: `<p>${message}</p>` }),
+    });
   }
+
+  res.json(order);
 });
-
-
 
 // ===== CUSTOMERS MANAGEMENT =====
 
-// Get all customers
 router.get("/customers", protectAdmin, async (req, res) => {
-  try {
-    const customers = await User.find({ role: "customer" }).select("-password");
-    res.json(customers);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
+  const customers = await User.find({ role: "customer" }).select("-password");
+  res.json(customers);
 });
 
-// Get a customer’s order history
-router.get("/customers/:id/orders", protectAdmin, async (req, res) => {
-  try {
-    const orders = await Order.find({ user: req.params.id }).sort({ createdAt: -1 });
-    res.json(orders);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
+router.get("/customers/:id/orders", protectAdmin, rejectBadId, async (req, res) => {
+  const orders = await Order.find({ user: req.params.id }).sort({ createdAt: -1 });
+  res.json(orders);
 });
 
 // ===== REPORTS =====
 
-// Sales overview
 router.get("/reports/overview", protectAdmin, async (req, res) => {
-  try {
-    const totalOrders = await Order.countDocuments();
-    const totalRevenueAgg = await Order.aggregate([
-      { $group: { _id: null, total: { $sum: "$totalAmount" } } }
-    ]);
-    const totalRevenue = totalRevenueAgg[0]?.total || 0;
+  const [totalOrders, revenueAgg, delivered, pending] = await Promise.all([
+    Order.countDocuments(),
+    // Revenue only counts orders that were actually paid
+    Order.aggregate([
+      { $match: { paymentStatus: "paid" } },
+      { $group: { _id: null, total: { $sum: "$totalAmount" } } },
+    ]),
+    Order.countDocuments({ status: "Delivered" }),
+    Order.countDocuments({ paymentStatus: "pending" }),
+  ]);
 
-    const delivered = await Order.countDocuments({ paymentStatus: "delivered" });
-    const pending = await Order.countDocuments({ paymentStatus: "pending" });
-
-    res.json({ totalOrders, totalRevenue, delivered, pending });
-  } catch (err) {
-    res.status(500).json({ error: "Failed to get overview" });
-  }
+  res.json({ totalOrders, totalRevenue: revenueAgg[0]?.total || 0, delivered, pending });
 });
-
 
 // Export sales report as CSV
 router.get("/reports/export", protectAdmin, async (req, res) => {
-  try {
-    const orders = await Order.find().populate("user", "name email");
+  const orders = await Order.find().populate("user", "name email").sort({ createdAt: -1 }).lean();
 
-    const fields = ["_id", "user.name", "user.email", "status", "totalPrice", "createdAt"];
-    const parser = new Parser({ fields });
-    const csv = parser.parse(orders);
+  const rows = orders.map((o) => ({
+    orderId: csvSafe(o._id),
+    customerName: csvSafe(o.user?.name || o.customerName),
+    customerEmail: csvSafe(o.user?.email || o.email),
+    status: csvSafe(o.status),
+    paymentStatus: csvSafe(o.paymentStatus),
+    paymentMethod: csvSafe(o.paymentMethod),
+    totalAmount: o.totalAmount,
+    createdAt: csvSafe(o.createdAt),
+  }));
 
-    res.header("Content-Type", "text/csv");
-    res.attachment("sales-report.csv");
-    return res.send(csv);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
+  const parser = new Parser({
+    fields: ["orderId", "customerName", "customerEmail", "status", "paymentStatus", "paymentMethod", "totalAmount", "createdAt"],
+  });
+
+  res.header("Content-Type", "text/csv");
+  res.attachment("sales-report.csv");
+  res.send(parser.parse(rows));
 });
 
+// ===== PRODUCTS =====
 
-
-// ✅ Add product with multiple images
-// Add product (Admin Only)
-/*router.post("/", protectAdmin, upload.array("images", 5), async (req, res) => {
-  console.log("===== New Product Request =====");
-  console.log("Body:", JSON.stringify(req.body, null, 2));
-  console.log("Files:", JSON.stringify(req.files, null, 2));
-
-  try {
-    const { name, description, price, stock, category, subCategory } = req.body;
-
-    if (!name || !price || !category) {
-      return res.status(400).json({ error: "Name, price, and category are required" });
-    }
-
-    const imageUrls = req.files ? req.files.map(file => file.path) : [];
-
-    const product = new Product({
-      name,
-      description,
-      price,
-      stock,
-      category,
-      subCategory: subCategory || null,
-      images: imageUrls,
-    });
-
-    await product.save();
-    res.status(201).json(product);
-  } catch (err) {
-    res.status(400).json({ error: err.message });
-  }
-});*/
-
-
-
-
-
+// Add product with up to 5 images
 router.post("/", protectAdmin, upload.array("images", 5), async (req, res) => {
-  try {
-    console.log("📦 Received product POST");
-    console.log("Body:", req.body);
-    console.log("Files:", req.files);
-
-    const { name, price, category, description, stock, subCategory } = req.body;
-
-    if (!name || !price || !category) {
-      return res.status(400).json({ error: "Name, price, and category are required" });
-    }
-
-    const product = new Product({
-      name,
-      price: Number(price),
-      stock: stock ? Number(stock) : 0,
-      description,
-      category,
-      subCategory: subCategory || null,
-      images: (req.files || []).map(f => f.path), // ✅ Cloudinary URLs
-    });
-
-    await product.save();
-    res.status(201).json(product);
-  } catch (err) {
-    console.error("❌ Add Product Error:", err);
-    res.status(500).json({ error: err.message });
+  const uploaded = (req.files || []).map((f) => f.path); // Cloudinary URLs
+  const { data, error } = parseProductFields(req.body, { partial: false });
+  if (error) {
+    await deleteImages(uploaded); // don't leave orphaned uploads behind
+    return res.status(400).json({ error });
   }
+
+  const product = new Product({ ...data, stock: data.stock ?? 0, images: uploaded });
+  await product.save();
+  res.status(201).json(product);
 });
 
-
-
-// ✅ Get all products
-// GET /admin/products?page=1&limit=10
-// ✅ Get all products (with pagination)
+// Get all products (paginated): GET /admin/products?page=1&limit=10
 router.get("/products", protectAdmin, async (req, res) => {
-  try {
-    console.log("➡️ Reached /admin/products route");
+  const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
+  const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 10, 1), 100);
+  const skip = (page - 1) * limit;
 
-    const page = parseInt(req.query.page) || 1;
-    const limit = parseInt(req.query.limit) || 10;
-    const skip = (page - 1) * limit;
+  const [total, products] = await Promise.all([
+    Product.countDocuments(),
+    Product.find().sort({ createdAt: -1 }).skip(skip).limit(limit).lean(),
+  ]);
 
-    console.log(`📄 Page: ${page}, Limit: ${limit}, Skip: ${skip}`);
-
-    const total = await Product.countDocuments();
-    console.log(`📦 Total products in DB: ${total}`);
-
-    const products = await Product.find()
-      .skip(skip)
-      .limit(limit)
-      .sort({ createdAt: -1 });
-
-    console.log(`✅ Returning ${products.length} products`);
-
-    res.json({
-      products,
-      total,
-      page,
-      pages: Math.ceil(total / limit),
-    });
-  } catch (err) {
-    console.error("❌ Error in /admin/products:", err.message);
-    res.status(500).json({ error: err.message });
-  }
+  res.json({ products, total, page, pages: Math.ceil(total / limit) });
 });
 
-
-// ✅ Get single product
-router.get("/:id", async (req, res) => {
-  try {
-    const product = await Product.findById(req.params.id);
-    if (!product) return res.status(404).json({ message: "Product not found" });
-    res.json(product);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
+// Get single product (public product data)
+router.get("/:id", rejectBadId, async (req, res) => {
+  const product = await Product.findById(req.params.id).lean();
+  if (!product) return res.status(404).json({ message: "Product not found" });
+  res.json(product);
 });
 
-
-
-
-// ✅ Update product (supports multiple new images)
-router.put("/:id", protectAdmin, upload.array("images", 5), async (req, res) => {
-  try {
-    const { name, description, price, stock, category } = req.body;
-    const product = await Product.findById(req.params.id);
-    if (!product) return res.status(404).json({ message: "Product not found" });
-
-    // Update fields if present
-    if (name) product.name = name;
-    if (description) product.description = description;
-    if (price) product.price = price;
-    if (stock) product.stock = stock;
-    if (category) product.category = category;
-
-    // Replace images if new ones are uploaded
-    if (req.files && req.files.length > 0) {
-      // Delete old images from Cloudinary
-      for (let imgUrl of product.images) {
-        const publicId = imgUrl.split("/").pop().split(".")[0];
-        await cloudinary.uploader.destroy(publicId);
-      }
-      product.images = req.files.map(file => file.path);
-    }
-
-    await product.save();
-    res.json(product);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
+// Update product (new images replace the old ones)
+router.put("/:id", protectAdmin, rejectBadId, upload.array("images", 5), async (req, res) => {
+  const uploaded = (req.files || []).map((f) => f.path);
+  const { data, error } = parseProductFields(req.body, { partial: true });
+  if (error) {
+    await deleteImages(uploaded);
+    return res.status(400).json({ error });
   }
+
+  const product = await Product.findById(req.params.id);
+  if (!product) {
+    await deleteImages(uploaded);
+    return res.status(404).json({ message: "Product not found" });
+  }
+
+  // `stock: 0` and `price: 0` are now applied correctly
+  Object.assign(product, data);
+
+  let oldImages = [];
+  if (uploaded.length > 0) {
+    oldImages = product.images;
+    product.images = uploaded;
+  }
+
+  await product.save();
+  await deleteImages(oldImages); // only after the save succeeded
+  res.json(product);
 });
 
+// Delete product
+router.delete("/:id", protectAdmin, rejectBadId, async (req, res) => {
+  const product = await Product.findById(req.params.id);
+  if (!product) return res.status(404).json({ message: "Product not found" });
 
-// ✅ Delete product
-router.delete("/:id", protectAdmin, async (req, res) => {
-  try {
-    const product = await Product.findById(req.params.id);
-    if (!product) return res.status(404).json({ message: "Product not found" });
-
-    for (let imgUrl of product.images) {
-      const publicId = imgUrl.split("/").pop().split(".")[0];
-      await cloudinary.uploader.destroy(publicId);
-    }
-
-    await product.deleteOne();
-    res.json({ message: "Product and images removed successfully" });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
+  await product.deleteOne();
+  await deleteImages(product.images);
+  res.json({ message: "Product and images removed successfully" });
 });
 
 module.exports = router;

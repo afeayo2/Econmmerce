@@ -1,51 +1,46 @@
-// middleware/authMiddleware.js
+// middlewares/authMiddleware.js
 const jwt = require("jsonwebtoken");
 const User = require("../models/User");
 
-async function protect(req, res, next) {
-  const token = req.header("Authorization")?.split(" ")[1];
-  if (!token) return res.status(401).json({ error: "No token, access denied" });
-
-  try {
-    const decoded = jwt.verify(token, process.env.JWT_SECRET);
-
-    const user = await User.findById(decoded.id).select("-password");
-    if (!user) return res.status(404).json({ error: "User not found" });
-
-    // ✅ Debugging
-    console.log("🔐 Authenticated User:", {
-      id: user._id.toString(),
-      name: user.name,
-      email: user.email
-    });
-
-    req.user = user; // full user document
-    next();
-  } catch (err) {
-    console.error("❌ Auth middleware error:", err.message);
-    res.status(401).json({ error: "Invalid token" });
-  }
+function getBearerToken(req) {
+  const header = req.header("Authorization") || "";
+  const [scheme, token] = header.split(" ");
+  return scheme === "Bearer" && token ? token : null;
 }
 
-// ProtectAdmin: only for admin users
-async function protectAdmin(req, res, next) {
-  const token = req.header("Authorization")?.split(" ")[1];
-  if (!token) return res.status(401).json({ error: "No token, access denied" });
+async function authenticate(req) {
+  const token = getBearerToken(req);
+  if (!token) return { status: 401, error: "No token, access denied" };
 
+  let decoded;
   try {
-    const decoded = jwt.verify(token, process.env.JWT_SECRET);
-    const user = await User.findById(decoded.id).select("-password");
-
-    if (!user) return res.status(404).json({ error: "User not found" });
-    if (user.role !== "admin") {
-      return res.status(403).json({ error: "Not authorized, admin only" });
-    }
-
-    req.user = user;
-    next();
-  } catch (err) {
-    res.status(400).json({ error: "Invalid token" });
+    decoded = jwt.verify(token, process.env.JWT_SECRET, { algorithms: ["HS256"] });
+  } catch {
+    return { status: 401, error: "Invalid or expired token" };
   }
+
+  const user = await User.findById(decoded.id).select("-password");
+  if (!user) return { status: 401, error: "Invalid or expired token" };
+  return { user };
+}
+
+// Any logged-in user
+async function protect(req, res, next) {
+  const { user, status, error } = await authenticate(req);
+  if (!user) return res.status(status).json({ error });
+  req.user = user;
+  next();
+}
+
+// Admin users only (role is always re-checked from the database)
+async function protectAdmin(req, res, next) {
+  const { user, status, error } = await authenticate(req);
+  if (!user) return res.status(status).json({ error });
+  if (user.role !== "admin") {
+    return res.status(403).json({ error: "Not authorized, admin only" });
+  }
+  req.user = user;
+  next();
 }
 
 module.exports = { protect, protectAdmin };

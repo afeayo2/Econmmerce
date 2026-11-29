@@ -1,26 +1,29 @@
 // config/paystack.js
 const axios = require('axios');
-require('dotenv').config();
 
-const PAYSTACK_SECRET_KEY = process.env.PAYSTACK_SECRET_KEY;
+const paystack = axios.create({
+  baseURL: 'https://api.paystack.co',
+  timeout: 15000,
+});
 
-exports.initializePayment = async (email, amount, metadata) => {
-    const res = await axios.post(
-        'https://api.paystack.co/transaction/initialize',
-        {
-            email,
-            amount: amount * 100, // Paystack accepts kobo
-            metadata
-        },
-        { headers: { Authorization: `Bearer ${process.env.PAYSTACK_SECRET_KEY}` } }
-    );
-    return res.data;
+function authHeaders() {
+  return { Authorization: `Bearer ${process.env.PAYSTACK_SECRET_KEY}` };
+}
+
+// amountKobo must be an integer number of kobo
+exports.initializePayment = async ({ email, amountKobo, reference, callbackUrl, metadata }) => {
+  const res = await paystack.post(
+    '/transaction/initialize',
+    { email, amount: amountKobo, reference, callback_url: callbackUrl, metadata },
+    { headers: authHeaders() }
+  );
+  return res.data;
 };
 
 exports.verifyPayment = async (reference) => {
-    const res = await axios.get(
-        `https://api.paystack.co/transaction/verify/${reference}`,
-        { headers: { Authorization: `Bearer ${process.env.PAYSTACK_SECRET_KEY}` } }
-    );
-    return res.data;
+  const res = await paystack.get(
+    `/transaction/verify/${encodeURIComponent(reference)}`,
+    { headers: authHeaders() }
+  );
+  return res.data;
 };

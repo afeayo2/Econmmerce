@@ -11,8 +11,8 @@ const orderSchema = new mongoose.Schema({
     {
       productId: { type: mongoose.Schema.Types.ObjectId, ref: "Product", required: true },
       name: String,
-      price: Number,
-      quantity: Number,
+      price: { type: Number, min: 0 },
+      quantity: { type: Number, min: 1 },
       customization: {
         customName: String,
         font: String,
@@ -20,7 +20,7 @@ const orderSchema = new mongoose.Schema({
       }
     }
   ],
-  totalAmount: { type: Number, required: true },
+  totalAmount: { type: Number, required: true, min: 0 },
   paymentMethod: { type: String, enum: ["paystack", "bank_transfer"], required: true },
   paymentStatus: { type: String, enum: ["pending", "paid"], default: "pending" }, // 💳 Payment
   status: { // 🚚 Order lifecycle

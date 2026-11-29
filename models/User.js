@@ -4,8 +4,8 @@ const bcrypt = require("bcryptjs");
 
 const userSchema = new mongoose.Schema(
   {
-    name: { type: String, required: true }, // works for both admin & customer
-    email: { type: String, required: true, unique: true },
+    name: { type: String, required: true, trim: true, maxlength: 100 }, // works for both admin & customer
+    email: { type: String, required: true, unique: true, trim: true, maxlength: 254 },
     password: { type: String, required: true },
     role: {
       type: String,

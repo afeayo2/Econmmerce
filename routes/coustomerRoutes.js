@@ -9,7 +9,18 @@ const { initializePayment, verifyPayment } = require('../config/paystack');
 const Product = require("../models/Product");
 const axios = require("axios");
 //const sendMail = require("../config/mailer");
-const { sendMail } = require("../config/mailer"); 
+const { sendMail } = require("../config/mailer");
+const { DELIVERY_ZONES, PICKUP_LABEL, findZone, paystackFeeFor } = require("../config/delivery");
+
+// Where Paystack returns customers, and where the storefront lives.
+// Override with env vars on the server if the domains ever change.
+const API_URL = (process.env.API_URL || "https://api.twinkleweetphyn.com.ng").replace(/\/$/, "");
+const FRONTEND_URL = (process.env.FRONTEND_URL || "https://twinkleweetphyn.com.ng").replace(/\/$/, "");
+
+// Delivery price list for the checkout page
+router.get('/delivery-zones', (req, res) => {
+  res.json({ pickup: { label: PICKUP_LABEL, fee: 0 }, zones: DELIVERY_ZONES });
+});
 
 
 
@@ -51,6 +62,19 @@ router.post('/login', async (req, res) => {
 router.post('/checkout', protect, async (req, res) => {
   try {
     const { address, phone, items, paymentMethod } = req.body;
+    const deliveryMethod = req.body.deliveryMethod === 'pickup' ? 'pickup' : 'delivery';
+    let zone = null;
+    if (deliveryMethod === 'delivery') {
+      // Older versions of the storefront don't send a zone: accept the order and
+      // let the delivery team quote the fee, instead of blocking checkout.
+      const legacyClient = req.body.deliveryMethod === undefined && req.body.deliveryZone === undefined;
+      zone = findZone(legacyClient ? 'lagos-other' : req.body.deliveryZone);
+      if (!zone) return res.status(400).json({ error: 'Please choose your delivery area' });
+      if (!address || !String(address).trim()) return res.status(400).json({ error: 'Delivery address is required' });
+    }
+    if (!['paystack', 'bank_transfer'].includes(paymentMethod)) {
+      return res.status(400).json({ error: 'Invalid payment method' });
+    }
 
     console.log("📦 Checkout Payload:", JSON.stringify(req.body, null, 2));
 
@@ -99,14 +123,28 @@ for (let item of items) {
 }
 
 
+    // ✅ Delivery + Paystack fee (always calculated here, never trusted from the browser)
+    const subtotal = totalAmount;
+    const deliveryFeePending = !!(zone && zone.fee === null);
+    const deliveryFee = zone && zone.fee ? zone.fee : 0;
+    const paystackFee = paymentMethod === 'paystack' ? paystackFeeFor(subtotal + deliveryFee) : 0;
+    totalAmount = subtotal + deliveryFee + paystackFee;
+
     // ✅ Create order
     const order = new Order({
       user: dbUser._id,
       customerName: dbUser.name,
       email: dbUser.email,
-      address,
+      address: deliveryMethod === 'pickup' ? (String(address || '').trim() || PICKUP_LABEL) : address,
       phone,
       items: orderItems,
+      subtotal,
+      deliveryMethod,
+      deliveryZone: zone ? zone.id : 'pickup',
+      deliveryZoneLabel: zone ? zone.label : PICKUP_LABEL,
+      deliveryFee,
+      deliveryFeePending,
+      paystackFee,
       totalAmount,
       paymentMethod,
       paymentStatus: "pending",
@@ -121,9 +159,10 @@ for (let item of items) {
         'https://api.paystack.co/transaction/initialize',
         {
           email: dbUser.email,
-          amount: totalAmount * 100,
+          amount: Math.round(totalAmount * 100), // kobo
           reference: `order_${order._id}`,
-          callback_url: `https://econmmerce-f364.vercel.app/coustomer/verify/${order._id}`
+          callback_url: `${API_URL}/coustomer/verify/${order._id}`,
+          metadata: { orderId: String(order._id), subtotal, deliveryFee, paystackFee, deliveryMethod }
         },
         { headers: { Authorization: `Bearer ${process.env.PAYSTACK_SECRET_KEY}` } }
       );
@@ -235,9 +274,13 @@ router.get('/verify/:orderId', async (req, res) => {
                 <p>Hi <strong>${order.customerName}</strong>,</p>
                 <p>Your order <strong>#${order._id}</strong> has been placed successfully.</p>
 
-                <p style="font-size:16px; margin:10px 0;">
-                  <b>Total Amount:</b> ₦${order.totalAmount.toLocaleString()}
-                </p>
+                <table cellpadding="4" style="font-size:15px; margin:10px 0;">
+                  <tr><td>Items:</td><td align="right">₦${(order.subtotal ?? order.totalAmount).toLocaleString()}</td></tr>
+                  <tr><td>Delivery:</td><td align="right">${order.deliveryMethod === 'pickup' ? 'Pickup (free)' : order.deliveryFeePending ? 'To be confirmed' : '₦' + (order.deliveryFee || 0).toLocaleString()}</td></tr>
+                  ${order.paystackFee ? `<tr><td>Payment processing fee:</td><td align="right">₦${order.paystackFee.toLocaleString()}</td></tr>` : ''}
+                  <tr><td><b>Total paid:</b></td><td align="right"><b>₦${order.totalAmount.toLocaleString()}</b></td></tr>
+                </table>
+                ${order.deliveryFeePending ? `<p style="background:#fff7e0; padding:10px; border-radius:6px;">🚚 Our delivery team will contact you shortly with the delivery fee for <b>${order.deliveryZoneLabel || 'your area'}</b>.</p>` : ''}
 
                 <!-- Order Items -->
                 <h3 style="margin-top:30px; border-bottom:1px solid #ddd; padding-bottom:5px;">🛍️ Order Summary</h3>
@@ -248,6 +291,7 @@ router.get('/verify/:orderId', async (req, res) => {
                 <!-- Shipping Info -->
                 <h3 style="margin-top:30px; border-bottom:1px solid #ddd; padding-bottom:5px;">📦 Shipping Info</h3>
                 <p>
+                  <b>${order.deliveryMethod === 'pickup' ? 'Pickup' : 'Delivery area'}:</b> ${order.deliveryZoneLabel || '—'}<br>
                   <b>Address:</b> ${order.address}<br>
                   <b>Phone:</b> ${order.phone}
                 </p>
@@ -263,13 +307,13 @@ router.get('/verify/:orderId', async (req, res) => {
         });
       }
 
-      return res.redirect(`https://twinkleweetphyn.onrender.com/order-success.html?orderId=${orderId}`);
+      return res.redirect(`${FRONTEND_URL}/order-success.html?orderId=${orderId}`);
     }
 
-    res.redirect(`/order-failed.html?reason=verification_failed`);
+    res.redirect(`${FRONTEND_URL}/checkout.html?payment=failed`);
   } catch (err) {
     console.error("❌ Paystack verify error:", err.response?.data || err.message);
-    res.redirect(`/order-failed.html?reason=server_error`);
+    res.redirect(`${FRONTEND_URL}/checkout.html?payment=failed`);
   }
 });
 

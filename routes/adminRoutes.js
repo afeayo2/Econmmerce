@@ -415,16 +415,17 @@ router.get("/:id", async (req, res) => {
 // ✅ Update product (supports multiple new images)
 router.put("/:id", protectAdmin, upload.array("images", 5), async (req, res) => {
   try {
-    const { name, description, price, stock, category } = req.body;
+    const { name, description, price, stock, category, subCategory } = req.body;
     const product = await Product.findById(req.params.id);
     if (!product) return res.status(404).json({ message: "Product not found" });
 
     // Update fields if present
     if (name) product.name = name;
-    if (description) product.description = description;
+    if (description !== undefined) product.description = description;
     if (price) product.price = price;
-    if (stock) product.stock = stock;
+    if (stock !== undefined && stock !== '') product.stock = Number(stock); // allows setting stock to 0
     if (category) product.category = category;
+    if (subCategory !== undefined) product.subCategory = subCategory || null;
 
     // Replace images if new ones are uploaded
     if (req.files && req.files.length > 0) {

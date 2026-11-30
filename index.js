@@ -114,6 +114,27 @@ app.get('/', (req, res) => {
   res.send('Welcome to our store');
 });
 
+// ✅ SEO: always-up-to-date sitemap of every product page (the storefront's
+// robots.txt points search engines here, so new products get found automatically).
+const Product = require('./models/Product');
+const SITE_URL = (process.env.FRONTEND_URL || 'https://twinkleweetphyn.com.ng').replace(/\/$/, '');
+const xmlEsc = (s) => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+app.get('/sitemap-products.xml', async (req, res) => {
+  const products = await Product.find({}, '_id name images updatedAt createdAt').sort({ createdAt: -1 }).lean();
+  const urls = products.map((p) => {
+    const date = p.updatedAt || p.createdAt;
+    const img = Array.isArray(p.images) && p.images[0]
+      ? `<image:image><image:loc>${xmlEsc(p.images[0])}</image:loc><image:title>${xmlEsc(p.name)}</image:title></image:image>`
+      : '';
+    return `<url><loc>${SITE_URL}/product-details?id=${p._id}</loc>` +
+      (date ? `<lastmod>${new Date(date).toISOString().slice(0, 10)}</lastmod>` : '') +
+      `<changefreq>weekly</changefreq><priority>0.8</priority>${img}</url>`;
+  }).join('');
+  res.set('Content-Type', 'application/xml; charset=utf-8');
+  res.set('Cache-Control', 'public, max-age=3600');
+  res.send(`<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:image="http://www.google.com/schemas/sitemap-image/1.1">${urls}</urlset>`);
+});
+
 // ✅ 404
 app.use((req, res) => {
   res.status(404).json({ error: 'Not found' });

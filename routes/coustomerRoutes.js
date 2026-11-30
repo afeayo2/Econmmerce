@@ -7,7 +7,7 @@ const Product = require("../models/Product");
 const { protect } = require("../middlewares/authMiddleware");
 const { initializePayment, verifyPayment } = require('../config/paystack');
 const { sendMailSafe } = require("../config/mailer");
-const { DELIVERY_ZONES, PICKUP_LABEL, findZone, paystackFeeFor } = require("../config/delivery");
+const { DELIVERY_ZONES, ROAD_NAMES, PICKUP_LABEL, findZone, detectZone, paystackFeeFor } = require("../config/delivery");
 const { buildOrderEmail } = require("../utils/orderEmail");
 const {
   escapeHtml,
@@ -35,7 +35,8 @@ function signToken(user) {
 
 // Delivery price list for the checkout page
 router.get('/delivery-zones', (req, res) => {
-  res.json({ pickup: { label: PICKUP_LABEL, fee: 0 }, zones: DELIVERY_ZONES });
+  // keywords + roadNames let the checkout page detect the area live, using the same rules as below
+  res.json({ pickup: { label: PICKUP_LABEL, fee: 0 }, zones: DELIVERY_ZONES, roadNames: ROAD_NAMES });
 });
 
 // Register
@@ -101,8 +102,15 @@ router.post('/checkout', protect, async (req, res) => {
     // Older versions of the storefront don't send a zone: accept the order and
     // let the delivery team quote the fee, instead of blocking checkout.
     const legacyClient = req.body.deliveryMethod === undefined && req.body.deliveryZone === undefined;
-    zone = findZone(legacyClient ? 'lagos-other' : req.body.deliveryZone);
-    if (!zone) return res.status(400).json({ error: 'Please choose your delivery area' });
+    const parts = req.body.addressParts;
+    if (parts && typeof parts === 'object' && !Array.isArray(parts)) {
+      // Current storefront: the area is detected from the address HERE, never taken from the browser
+      const str = (v) => (typeof v === 'string' ? v.slice(0, 200) : '');
+      zone = detectZone({ street: str(parts.street), street2: str(parts.street2), city: str(parts.city), state: str(parts.state) });
+    } else {
+      zone = findZone(legacyClient ? 'lagos-other' : req.body.deliveryZone);
+    }
+    if (!zone) return res.status(400).json({ error: 'Please enter your delivery address' });
     if (!isNonEmptyString(address, 500)) return res.status(400).json({ error: 'Delivery address is required' });
   }
 
@@ -159,9 +167,18 @@ router.post('/checkout', protect, async (req, res) => {
   const paystackFee = paymentMethod === 'paystack' ? paystackFeeFor(subtotal + deliveryFee) : 0;
   const totalAmount = subtotal + deliveryFee + paystackFee;
 
+  // Some older accounts have no name saved, which made checkout fail with
+  // "customerName: Path `customerName` is required". Use the recipient name typed at
+  // checkout, then the account name, then the email, so this can't block an order.
+  const recipientName = typeof req.body.recipientName === 'string' ? req.body.recipientName.trim().slice(0, 100) : '';
+  const customerName = recipientName ||
+    (typeof dbUser.name === 'string' && dbUser.name.trim()) ||
+    (dbUser.email ? String(dbUser.email).split('@')[0] : '') || 'Customer';
+  if (!dbUser.email) return res.status(400).json({ error: 'Your account has no email address. Please contact us.' });
+
   const order = new Order({
     user: dbUser._id,
-    customerName: dbUser.name,
+    customerName,
     email: dbUser.email,
     address: deliveryMethod === 'pickup' ? ((address || '').trim() || PICKUP_LABEL) : address.trim(),
     phone: phone ? phone.trim() : undefined,

@@ -210,44 +210,49 @@ router.put("/orders/:id", protectAdmin, rejectBadId, async (req, res) => {
   // ✉️ Lifecycle email (sent in the background; a mail failure won't fail the update)
   const recipient = order.user?.email || order.email;
   if (recipient) {
-    const name = escapeHtml(order.user?.name || order.customerName || "Customer");
-    const id = order._id;
-    let subject = "Order Update";
-    let header = "Order Update";
-    let message = `Your order <b>#${id}</b> is now <b>${escapeHtml(order.status)}</b>.`;
+    const name = escapeHtml(order.customerName || order.user?.name || "there");
+    const shortId = String(order._id).slice(-8).toUpperCase();
+    const pickup = order.deliveryMethod === "pickup";
+    const hi = `<p style="margin:0 0 10px;">Hi <strong>${name}</strong>,</p>`;
+    let subject = `Order #${shortId} update`;
+    let header = "Order update";
+    let subtitle = `Your order is now ${escapeHtml(order.status)}`;
+    let message = `${hi}<p style="margin:0 0 10px;">Your order <b>#${shortId}</b> is now <b>${escapeHtml(order.status)}</b>.</p>`;
 
     switch (order.status) {
       case "Confirmed":
-        subject = "✅ Order Confirmed";
-        header = "Your Order is Confirmed 🎉";
-        message = `Hi ${name},<br>Your order <b>#${id}</b> has been confirmed.`;
+        subject = `✅ Order #${shortId} confirmed`;
+        header = "Your order is confirmed 🎉";
+        subtitle = "We’re preparing it now";
+        message = `${hi}<p style="margin:0 0 10px;">Good news — your order <b>#${shortId}</b> has been confirmed and our team is preparing it${order.items?.some((i) => i.customization) ? " (custom pieces are made especially for you)" : ""}.</p>`;
         break;
       case "Shipped":
-        subject = "📦 Order Shipped";
-        header = "Your Order is on the Way 🚚";
-        message = `Hi ${name},<br>
-          Your order <b>#${id}</b> has been shipped via
-          <b>${escapeHtml(order.shipping?.courier || "our courier")}</b>.<br>
-          Tracking No: <b>${escapeHtml(order.shipping?.trackingNo || "N/A")}</b>.`;
+        subject = pickup ? `📍 Order #${shortId} is ready for pickup` : `🚚 Order #${shortId} is on its way`;
+        header = pickup ? "Your order is ready for pickup 📍" : "Your order is on its way 🚚";
+        subtitle = pickup ? "Collect it from our Gbagada pickup point" : `Shipped via ${escapeHtml(order.shipping?.courier || "our courier")}`;
+        message = `${hi}<p style="margin:0 0 10px;">${pickup
+          ? `Your order <b>#${shortId}</b> is ready! You can collect it from our pickup point in Gbagada, Lagos.`
+          : `Your order <b>#${shortId}</b> has been shipped${order.shipping?.courier ? ` via <b>${escapeHtml(order.shipping.courier)}</b>` : ""}.${order.shipping?.trackingNo ? ` Your tracking number is <b>${escapeHtml(order.shipping.trackingNo)}</b>.` : ""}`}</p>`;
         break;
       case "Delivered":
-        subject = "🎊 Order Delivered";
-        header = "Your Order has Arrived!";
-        message = `Hi ${name},<br>
-          Your order <b>#${id}</b> has been delivered.<br>
-          Thank you for shopping with us 💖`;
+        subject = `💖 Order #${shortId} delivered`;
+        header = "Your order has arrived! ✨";
+        subtitle = "Thank you for shopping with us";
+        message = `${hi}<p style="margin:0 0 10px;">Your order <b>#${shortId}</b> has been ${pickup ? "collected" : "delivered"}. We hope you love it! 💖</p>
+          <p style="margin:0 0 10px;">Tag us on Instagram <b>@twinkle_weet_phyn</b> — we’d love to see you shine.</p>`;
         break;
       case "Cancelled":
-        subject = "⚠️ Order Cancelled";
-        header = "Order Cancelled";
-        message = `Hi ${name},<br>Unfortunately, your order <b>#${id}</b> has been cancelled.`;
+        subject = `Order #${shortId} cancelled`;
+        header = "Your order was cancelled";
+        subtitle = "Reach out if this is unexpected";
+        message = `${hi}<p style="margin:0 0 10px;">Your order <b>#${shortId}</b> has been cancelled. If you didn’t expect this or have any questions, please chat with us on WhatsApp — we’re happy to help.</p>`;
         break;
     }
 
     sendMailSafe({
       to: recipient,
       subject,
-      html: buildOrderEmail({ order, header, messageHtml: `<p>${message}</p>` }),
+      html: buildOrderEmail({ order, header, subtitle, messageHtml: message }),
     });
   }
 
@@ -289,17 +294,27 @@ router.get("/reports/export", protectAdmin, async (req, res) => {
 
   const rows = orders.map((o) => ({
     orderId: csvSafe(o._id),
-    customerName: csvSafe(o.user?.name || o.customerName),
+    createdAt: csvSafe(o.createdAt ? new Date(o.createdAt).toISOString().replace("T", " ").slice(0, 16) : ""),
+    customerName: csvSafe(o.customerName || o.user?.name),
     customerEmail: csvSafe(o.user?.email || o.email),
+    phone: csvSafe(o.phone),
     status: csvSafe(o.status),
     paymentStatus: csvSafe(o.paymentStatus),
     paymentMethod: csvSafe(o.paymentMethod),
+    deliveryMethod: csvSafe(o.deliveryMethod),
+    deliveryArea: csvSafe(o.deliveryZoneLabel),
+    deliveryFeePending: o.deliveryFeePending ? "yes" : "no",
+    address: csvSafe(o.address),
+    items: csvSafe((o.items || []).map((i) => `${i.quantity}x ${i.name}${i.customization?.customName ? ` [${i.customization.customName}/font ${i.customization.font}/${i.customization.color}]` : ""}`).join("; ")),
+    subtotal: o.subtotal ?? "",
+    deliveryFee: o.deliveryFee ?? "",
+    paystackFee: o.paystackFee ?? "",
     totalAmount: o.totalAmount,
-    createdAt: csvSafe(o.createdAt),
   }));
 
   const parser = new Parser({
-    fields: ["orderId", "customerName", "customerEmail", "status", "paymentStatus", "paymentMethod", "totalAmount", "createdAt"],
+    fields: ["orderId", "createdAt", "customerName", "customerEmail", "phone", "status", "paymentStatus", "paymentMethod",
+      "deliveryMethod", "deliveryArea", "deliveryFeePending", "address", "items", "subtotal", "deliveryFee", "paystackFee", "totalAmount"],
   });
 
   res.header("Content-Type", "text/csv");

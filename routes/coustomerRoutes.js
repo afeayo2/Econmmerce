@@ -8,7 +8,7 @@ const { protect } = require("../middlewares/authMiddleware");
 const { initializePayment, verifyPayment } = require('../config/paystack');
 const { sendMailSafe } = require("../config/mailer");
 const { DELIVERY_ZONES, ROAD_NAMES, PICKUP_LABEL, findZone, detectZone, paystackFeeFor } = require("../config/delivery");
-const { buildOrderEmail } = require("../utils/orderEmail");
+const { buildOrderEmail, buildAdminOrderEmail, buildWelcomeEmail } = require("../utils/orderEmail");
 const {
   escapeHtml,
   isValidObjectId,
@@ -56,6 +56,9 @@ router.post('/register', async (req, res) => {
   // role is never taken from the request: always "customer"
   const user = new User({ name: name.trim(), email: cleanEmail, password });
   await user.save();
+
+  // Welcome email (background; never blocks sign-up)
+  sendMailSafe({ to: user.email, subject: "Welcome to Twinkleweetphyn ✨", html: buildWelcomeEmail(user.name) });
 
   res.json({ token: signToken(user), user: publicUser(user) });
 });
@@ -283,17 +286,26 @@ router.get('/verify/:orderId', async (req, res) => {
     if (paidOrder) {
       sendMailSafe({
         to: paidOrder.email,
-        subject: "✅ Order Placed Successfully",
+        subject: `✅ Order confirmed — #${String(paidOrder._id).slice(-8).toUpperCase()}`,
         html: buildOrderEmail({
           order: paidOrder,
-          header: "🎉 Thank You for Your Order!",
+          header: "Thank you for your order! 🎉",
+          subtitle: "Your payment was successful",
           totalLabel: "Total paid",
           messageHtml: `
-            <p>Hi <strong>${escapeHtml(paidOrder.customerName)}</strong>,</p>
-            <p>Your order <strong>#${paidOrder._id}</strong> has been placed successfully.</p>`,
-          footerNote: `<p style="margin-top:20px;">We’ll notify you when your order is ${paidOrder.deliveryMethod === 'pickup' ? 'ready for pickup' : 'shipped'}.</p>`,
+            <p style="margin:0 0 10px;">Hi <strong>${escapeHtml(paidOrder.customerName)}</strong>,</p>
+            <p style="margin:0 0 10px;">We’ve received your order and payment. We’re getting it ready with love 💎 and will email you again when it’s ${paidOrder.deliveryMethod === 'pickup' ? 'ready for pickup' : 'on its way'}.</p>`,
         }),
       });
+
+      // Optional: alert the shop owner about every new paid order
+      if (process.env.ADMIN_NOTIFY_EMAIL) {
+        sendMailSafe({
+          to: process.env.ADMIN_NOTIFY_EMAIL,
+          subject: `🛍️ New paid order #${String(paidOrder._id).slice(-8).toUpperCase()} — ₦${Number(paidOrder.totalAmount).toLocaleString('en-NG')}`,
+          html: buildAdminOrderEmail(paidOrder),
+        });
+      }
     }
 
     return success();

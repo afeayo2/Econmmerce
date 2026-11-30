@@ -7,8 +7,10 @@
 // Zones are checked IN THIS ORDER — more specific areas first
 // (e.g. "Ibeju-Lekki" before "Lekki", "Iyana Ipaja" before "Ipaja", "Sangotedo" before "Sango").
 // fee: price in Naira. fee: null => "our delivery team will contact you".
+// states: which states the area belongs to (default: Lagos only). Border areas like
+// Sango, Mowe, Ibafo and Akute are in Ogun State but still on our Lagos price list.
 const DELIVERY_ZONES = [
-  { id: "outskirts", label: "Sangotedo / Ibeju-Lekki / Ikate / Akute / Epe / Lakowe / Mowe / Ibafo", fee: null,
+  { id: "outskirts", label: "Sangotedo / Ibeju-Lekki / Ikate / Akute / Epe / Lakowe / Mowe / Ibafo", fee: null, states: ["lagos", "ogun"],
     keywords: ["sangotedo", "ibeju lekki", "ibeju", "ikate", "akute", "epe", "lakowe", "mowe", "ibafo", "awoyaya", "abijo"] },
   { id: "abule-egba", label: "Abule Egba / Iyana Ipaja / Ayobo", fee: 6000,
     keywords: ["abule egba", "iyana ipaja", "ayobo"] },
@@ -44,7 +46,7 @@ const DELIVERY_ZONES = [
     keywords: ["ikoyi", "lekki", "victoria island", "oniru", "banana island"] },
   { id: "ikorodu", label: "Ikorodu Garage", fee: 7000,
     keywords: ["ikorodu"] },
-  { id: "sango", label: "Sango Garage", fee: 7000,
+  { id: "sango", label: "Sango Garage", fee: 7000, states: ["lagos", "ogun"],
     keywords: ["sango"] },
   // Fallbacks (no keywords): chosen automatically when nothing above matches
   { id: "lagos-other", label: "Another area in Lagos", fee: null, keywords: [] },
@@ -87,16 +89,24 @@ function normalize(text) {
  *   3. otherwise                                                                     -> lagos-other
  * Zones 1-with-fee:null, lagos-other and interstate are "team will contact you".
  */
+// "Lagos State", "lagos", "" -> "lagos"; "FCT Abuja" -> "fct abuja"; "Ogun State" -> "ogun"
+function normalizeState(state) {
+  const s = normalize(state).trim().replace(/ state$/, "");
+  return s || "lagos"; // no state given: assume Lagos
+}
+
 function detectZone({ street = "", street2 = "", city = "", state = "" } = {}) {
-  const text = normalize([street, street2, city, state].join(" "));
+  // The state comes FIRST: "Ikeja, Ekiti State" is interstate, not Ikeja.
+  const st = normalizeState(state);
+  const text = normalize([street, street2, city].join(" "));
   for (const zone of DELIVERY_ZONES) {
+    const zoneStates = zone.states || ["lagos"];
+    if (!zoneStates.includes(st)) continue;
     for (const kw of zone.keywords) {
       if (text.includes(" " + kw + " ")) return zone;
     }
   }
-  const st = normalize(state).trim();
-  if (st && st !== "lagos" && st !== "lagos state") return findZone("interstate");
-  return findZone("lagos-other");
+  return findZone(st === "lagos" ? "lagos-other" : "interstate");
 }
 
 /*

@@ -21,6 +21,10 @@ async function authenticate(req) {
 
   const user = await User.findById(decoded.id).select("-password");
   if (!user) return { status: 401, error: "Invalid or expired token" };
+  // Token issued before the last password change: the user must log in again
+  if (user.passwordChangedAt && decoded.iat && decoded.iat * 1000 < user.passwordChangedAt.getTime()) {
+    return { status: 401, error: "Your password was changed. Please log in again." };
+  }
   return { user };
 }
 

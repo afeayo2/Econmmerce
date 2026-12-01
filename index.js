@@ -98,7 +98,7 @@ const authLimiter = rateLimit({
 });
 
 app.use(apiLimiter);
-app.use(['/admin/login', '/admin/register-admin', '/coustomer/login', '/coustomer/register'], authLimiter);
+app.use(['/admin/login', '/admin/register-admin', '/admin/change-password', '/coustomer/login', '/coustomer/register'], authLimiter);
 
 // ✅ Routes
 const adminRoutes = require('./routes/adminRoutes');

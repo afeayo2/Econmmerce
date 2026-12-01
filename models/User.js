@@ -12,6 +12,9 @@ const userSchema = new mongoose.Schema(
       enum: ["admin", "customer"],
       default: "customer",
     },
+    // When the password was last changed. Login tokens issued before this
+    // moment are rejected, so changing the password signs out other devices.
+    passwordChangedAt: Date,
   },
   { timestamps: true }
 );
@@ -20,6 +23,8 @@ const userSchema = new mongoose.Schema(
 userSchema.pre("save", async function (next) {
   if (!this.isModified("password")) return next();
   this.password = await bcrypt.hash(this.password, 10);
+  // 1s in the past so the fresh token issued right after the change stays valid
+  if (!this.isNew) this.passwordChangedAt = new Date(Date.now() - 1000);
   next();
 });
 

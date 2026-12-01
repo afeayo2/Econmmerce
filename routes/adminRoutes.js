@@ -155,6 +155,37 @@ router.post('/login', async (req, res) => {
   res.json({ token });
 });
 
+// Change the logged-in admin's password.
+// Requires the current password; on success every other session (other devices,
+// old tokens) is signed out and a fresh token is returned for this one.
+router.post('/change-password', protectAdmin, async (req, res) => {
+  const { currentPassword, newPassword } = req.body || {};
+  if (typeof currentPassword !== 'string' || typeof newPassword !== 'string') {
+    return res.status(400).json({ error: 'Please enter your current and new password' });
+  }
+  if (newPassword.length < 8 || newPassword.length > 128) {
+    return res.status(400).json({ error: 'New password must be 8-128 characters' });
+  }
+  if (newPassword === currentPassword) {
+    return res.status(400).json({ error: 'New password must be different from the current one' });
+  }
+
+  const user = await User.findById(req.user._id); // includes the password hash
+  if (!user || !(await user.comparePassword(currentPassword))) {
+    return res.status(400).json({ error: 'Current password is incorrect' });
+  }
+
+  user.password = newPassword; // hashed + passwordChangedAt set by the model
+  await user.save();
+
+  const token = jwt.sign(
+    { id: user._id, role: user.role },
+    process.env.JWT_SECRET,
+    { algorithm: 'HS256', expiresIn: '1d' }
+  );
+  res.json({ message: 'Password changed successfully', token });
+});
+
 // ===== ORDERS MANAGEMENT =====
 
 // Get all orders

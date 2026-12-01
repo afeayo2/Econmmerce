@@ -265,15 +265,29 @@ router.get('/verify/:orderId', async (req, res) => {
     const tx = verification?.data;
     const expectedKobo = Math.round(order.totalAmount * 100);
 
+    // If "charge customers the transaction fees" is switched on in the Paystack
+    // dashboard, Paystack adds its own fee ON TOP of our amount: `amount` is then
+    // larger, and `requested_amount` is the amount we asked for. Comparing only
+    // `amount` marked real, paid orders as failed. We accept the payment when the
+    // amount WE requested matches, and the customer paid at least that much.
+    const chargedKobo = Number(tx?.amount);
+    const requestedKobo = Number(tx?.requested_amount ?? tx?.amount);
+    const amountOk = requestedKobo === expectedKobo && chargedKobo >= expectedKobo;
+
     if (
       !verification?.status ||
       tx?.status !== 'success' ||
       tx.reference !== expectedRef ||
-      Number(tx.amount) !== expectedKobo ||
+      !amountOk ||
       (tx.currency && tx.currency !== 'NGN')
     ) {
-      console.warn("⚠️ Payment verification mismatch for order", String(order._id));
+      console.warn("⚠️ Payment verification mismatch for order", String(order._id),
+        { status: tx?.status, expectedKobo, chargedKobo, requestedKobo });
       return failed();
+    }
+    if (chargedKobo > expectedKobo) {
+      console.warn(`⚠️ Paystack added its own fee on top for order ${order._id}: customer paid ${chargedKobo / 100}, order total ${expectedKobo / 100}. ` +
+        "Turn OFF 'charge customers the transaction fees' in the Paystack dashboard (our checkout already adds the fee).");
     }
 
     // Atomic so a double redirect/refresh can't send two emails.

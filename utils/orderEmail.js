@@ -216,4 +216,41 @@ function buildWelcomeEmail(name) {
   return layout({ title: "Welcome to Twinkleweetphyn ✨", subtitle: "You’re a star, you shine.", preheader: "Your account is ready — start shopping", content });
 }
 
-module.exports = { buildOrderEmail, buildAdminOrderEmail, buildWelcomeEmail, layout };
+/** Admin alert: products that are running low or have sold out after an order. */
+function buildStockAlertEmail(alerts, order) {
+  const shortId = String(order?._id || "").slice(-8).toUpperCase();
+  const rows = alerts.map((a) => {
+    const img = thumb(a.image);
+    const badge = a.soldOut
+      ? `<span style="display:inline-block;background:#fdecec;color:#b42318;border-radius:999px;padding:3px 10px;font-size:12px;font-weight:700;">SOLD OUT · hidden from shop</span>`
+      : `<span style="display:inline-block;background:#fff4d6;color:#7a5300;border-radius:999px;padding:3px 10px;font-size:12px;font-weight:700;">ONLY ${escapeHtml(a.stock)} LEFT</span>`;
+    return `<tr>
+      <td width="72" valign="top" style="padding:14px 0;border-bottom:1px solid ${LINE};">
+        ${img ? `<img src="${escapeHtml(img)}" width="64" height="64" alt="" style="display:block;border-radius:10px;object-fit:cover;background:${SOFT};">` : ""}
+      </td>
+      <td valign="top" style="${FONT}padding:14px 10px;border-bottom:1px solid ${LINE};">
+        <div style="font-size:15px;font-weight:600;color:${INK};line-height:1.35;">${escapeHtml(a.name)}</div>
+        <div style="font-size:13px;color:${MUTED};margin:4px 0 6px;">Just sold: ${escapeHtml(a.sold)} · Stock now: <b style="color:${INK};">${escapeHtml(a.stock)}</b></div>
+        ${badge}
+      </td>
+    </tr>`;
+  }).join("");
+  const soldOut = alerts.some((a) => a.soldOut);
+  const content = `
+    <p style="margin:0 0 10px;">${shortId ? `Order <b>#${escapeHtml(shortId)}</b> was just paid, and these` : "These"} products need your attention:</p>
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">${rows}</table>
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-top:20px;">
+      <tr><td style="${FONT}background:${SOFT};border-radius:12px;padding:14px 16px;font-size:14px;line-height:1.6;color:${INK};">
+        ${soldOut ? "<b>Sold-out products are hidden from the shop automatically.</b> They stay in your dashboard. " : ""}
+        To restock, open <b>Admin → Products</b>, edit the product and set a new stock number${soldOut ? "; it will appear in the shop again straight away" : ""}.
+      </td></tr></table>
+    ${button(`${SITE}/adminDashboard.html`, "Open admin dashboard")}`;
+  return layout({
+    title: soldOut ? "Sold out ⛔" : "Running low ⚠️",
+    subtitle: soldOut ? "Time to restock" : `${alerts.length} product${alerts.length > 1 ? "s" : ""} at ${Math.max(...alerts.map((a) => a.stock))} or fewer`,
+    preheader: alerts.map((a) => `${a.name}: ${a.stock} left`).join(" · "),
+    content,
+  });
+}
+
+module.exports = { buildOrderEmail, buildAdminOrderEmail, buildWelcomeEmail, buildStockAlertEmail, layout };

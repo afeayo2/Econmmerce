@@ -9,6 +9,7 @@ const { initializePayment, verifyPayment } = require('../config/paystack');
 const { sendMailSafe } = require("../config/mailer");
 const { DELIVERY_ZONES, ROAD_NAMES, PICKUP_LABEL, findZone, detectZone, paystackFeeFor } = require("../config/delivery");
 const { buildOrderEmail, buildAdminOrderEmail, buildWelcomeEmail } = require("../utils/orderEmail");
+const { applyStockForPaidOrder, isMadeToOrder } = require("../utils/stock");
 const {
   escapeHtml,
   isValidObjectId,
@@ -138,8 +139,13 @@ router.post('/checkout', protect, async (req, res) => {
 
     const requested = (qtyByProduct.get(String(product._id)) || 0) + quantity;
     qtyByProduct.set(String(product._id), requested);
-    if (product.stock < requested) {
-      return res.status(400).json({ error: `Not enough stock for ${product.name}` });
+    // Custom pieces are made to order, so they never run out
+    if (!isMadeToOrder(product) && product.stock < requested) {
+      return res.status(400).json({
+        error: product.stock > 0
+          ? `Only ${product.stock} left of ${product.name}. Please reduce the quantity in your cart.`
+          : `Sorry, ${product.name} has just sold out. Please remove it from your cart.`,
+      });
     }
 
     let customization;
@@ -321,6 +327,10 @@ router.get('/verify/:orderId', async (req, res) => {
         });
       }
     }
+
+    // Reduce stock (runs once per order; sends low-stock / sold-out alerts to the admin).
+    // In the background so the customer isn't kept waiting.
+    applyStockForPaidOrder(order._id).catch((err) => console.error("❌ Stock update failed:", err.message));
 
     return success();
   } catch (err) {

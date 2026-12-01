@@ -9,6 +9,7 @@ const { protectAdmin } = require("../middlewares/authMiddleware");
 const { sendMailSafe } = require("../config/mailer");
 const { storage, cloudinary } = require("../config/cloudinary");
 const { buildOrderEmail } = require("../utils/orderEmail");
+const { applyStockForPaidOrder } = require("../utils/stock");
 const {
   escapeHtml,
   isValidObjectId,
@@ -232,11 +233,19 @@ router.put("/orders/:id", protectAdmin, rejectBadId, async (req, res) => {
     .populate("items.productId", "name images");
   if (!order) return res.status(404).json({ message: "Order not found" });
 
+  const wasPaid = order.paymentStatus === "paid";
   if (status) order.status = status;
   if (paymentStatus) order.paymentStatus = paymentStatus;
   if (cleanShipping) order.shipping = cleanShipping;
 
   await order.save();
+
+  // Order marked as paid by the admin right now (e.g. bank transfer): reduce stock once.
+  // Only on the change to "paid" — editing an older paid order (status, shipping)
+  // must not suddenly deduct stock for a sale from before stock tracking existed.
+  if (!wasPaid && order.paymentStatus === "paid") {
+    applyStockForPaidOrder(order._id).catch((err) => console.error("❌ Stock update failed:", err.message));
+  }
 
   // ✉️ Lifecycle email (sent in the background; a mail failure won't fail the update)
   const recipient = order.user?.email || order.email;

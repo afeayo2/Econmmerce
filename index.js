@@ -117,10 +117,12 @@ app.get('/', (req, res) => {
 // ✅ SEO: always-up-to-date sitemap of every product page (the storefront's
 // robots.txt points search engines here, so new products get found automatically).
 const Product = require('./models/Product');
+const { AVAILABLE_FILTER } = require('./utils/stock');
 const SITE_URL = (process.env.FRONTEND_URL || 'https://twinkleweetphyn.com.ng').replace(/\/$/, '');
 const xmlEsc = (s) => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 app.get('/sitemap-products.xml', async (req, res) => {
-  const products = await Product.find({}, '_id name images updatedAt createdAt').sort({ createdAt: -1 }).lean();
+  // Only products customers can buy (sold-out ones are hidden from the shop)
+  const products = await Product.find(AVAILABLE_FILTER, '_id name images updatedAt createdAt').sort({ createdAt: -1 }).lean();
   const urls = products.map((p) => {
     const date = p.updatedAt || p.createdAt;
     const img = Array.isArray(p.images) && p.images[0]

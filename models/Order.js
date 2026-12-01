@@ -37,6 +37,7 @@ const orderSchema = new mongoose.Schema({
     default: "Pending"
   },
   paystackRef: String,
+  stockDeducted: { type: Boolean, default: false }, // set once stock has been reduced for this paid order
   shipping: {
     courier: String,
     trackingNo: String,

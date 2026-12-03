@@ -8,7 +8,8 @@ const { protect } = require("../middlewares/authMiddleware");
 const { initializePayment, verifyPayment } = require('../config/paystack');
 const { sendMailSafe } = require("../config/mailer");
 const { DELIVERY_ZONES, ROAD_NAMES, PICKUP_LABEL, findZone, detectZone, paystackFeeFor } = require("../config/delivery");
-const { buildOrderEmail, buildAdminOrderEmail, buildWelcomeEmail } = require("../utils/orderEmail");
+const { buildOrderEmail, buildAdminOrderEmail, buildWelcomeEmail, buildBankTransferEmail } = require("../utils/orderEmail");
+const { BANK_DETAILS } = require("../config/bank");
 const { applyStockForPaidOrder, isMadeToOrder } = require("../utils/stock");
 const {
   escapeHtml,
@@ -226,17 +227,35 @@ router.post('/checkout', protect, async (req, res) => {
     }
   }
 
-  // Bank transfer flow
+  // Bank transfer flow: the order waits as "pending" until the admin confirms the
+  // money arrived (Admin → Orders → Mark as paid). Stock is reduced at that point.
+  const shortRef = String(order._id).slice(-8).toUpperCase();
+  const populated = await Order.findById(order._id).populate('items.productId', 'name images');
+
+  sendMailSafe({
+    to: dbUser.email,
+    subject: `Complete your payment — order #${shortRef}`,
+    html: buildBankTransferEmail(populated, BANK_DETAILS),
+  });
+  if (process.env.ADMIN_NOTIFY_EMAIL) {
+    sendMailSafe({
+      to: process.env.ADMIN_NOTIFY_EMAIL,
+      subject: `🏦 New bank-transfer order #${shortRef} — ₦${Number(totalAmount).toLocaleString('en-NG')} (awaiting payment)`,
+      html: buildAdminOrderEmail(populated, { awaitingTransfer: true }),
+    });
+  }
+
   return res.json({
     message: 'Please transfer the amount to the account below',
     orderId: order._id,
-    bankDetails: {
-      bankName: 'Opay',
-      accountNumber: '6104896244',
-      accountName: 'TWINKLEWEETPHYN',
-      amount: totalAmount,
-    },
+    reference: shortRef,
+    bankDetails: { ...BANK_DETAILS, amount: totalAmount },
   });
+});
+
+// Bank details for the "complete your payment" page
+router.get('/bank-details', (req, res) => {
+  res.json(BANK_DETAILS);
 });
 
 // My orders

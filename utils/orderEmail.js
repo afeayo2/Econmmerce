@@ -186,18 +186,64 @@ function buildOrderEmail({ order, header, messageHtml, totalLabel = "Order total
   });
 }
 
-/** Short notification for the shop owner when a new order is paid. */
-function buildAdminOrderEmail(order) {
+/** Bank-details card used in the "complete your payment" email. */
+function bankCard(bank, amount, reference) {
+  const row = (label, value, big) => `<tr>
+    <td style="${FONT}padding:7px 0;font-size:13px;color:${MUTED};">${label}</td>
+    <td align="right" style="${FONT}padding:7px 0;font-size:${big ? 20 : 15}px;font-weight:${big ? 800 : 700};color:${big ? BRAND : INK};letter-spacing:${big ? "1px" : "0"};">${value}</td></tr>`;
+  return `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:18px 0;">
+    <tr><td style="${FONT}border:2px solid ${BRAND};border-radius:14px;padding:16px 18px;">
+      <div style="font-size:12px;font-weight:700;letter-spacing:1px;text-transform:uppercase;color:${BRAND};margin-bottom:4px;">🏦 Pay by bank transfer</div>
+      <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+        ${row("Bank", escapeHtml(bank.bankName))}
+        ${row("Account number", escapeHtml(bank.accountNumber), true)}
+        ${row("Account name", escapeHtml(bank.accountName))}
+        ${row("Amount", naira(amount), true)}
+        ${row("Narration / reference", escapeHtml(reference))}
+      </table>
+    </td></tr></table>`;
+}
+
+/** Customer email right after placing a bank-transfer order. */
+function buildBankTransferEmail(order, bank) {
   const shortId = String(order._id || "").slice(-8).toUpperCase();
   const content = `
-    <p style="margin:0 0 6px;">A new order has been <b>paid</b> on the website.</p>
+    <p style="margin:0 0 10px;">Hi <strong>${escapeHtml(order.customerName || "there")}</strong>,</p>
+    <p style="margin:0 0 10px;">Thank you for your order! To complete it, please transfer <b>${naira(order.totalAmount)}</b> to the account below and use <b>${escapeHtml(shortId)}</b> as the narration / reference.</p>
+    ${bankCard(bank, order.totalAmount, shortId)}
+    <p style="margin:0 0 10px;">After paying, send your payment receipt to us on <a href="${WHATSAPP}?text=${encodeURIComponent(`Hello, I have paid for order ${shortId} by bank transfer. Here is my receipt.`)}" style="color:${BRAND};font-weight:700;">WhatsApp</a>. We’ll confirm your payment and start preparing your order — you’ll get an email as soon as it’s confirmed.</p>
+    ${itemsTable(order)}
+    ${totalsTable(order, "Amount to transfer")}
+    ${deliveryCard(order)}
+    ${button(`${SITE}/order-success?orderId=${encodeURIComponent(String(order._id))}`, "View payment details")}`;
+  return layout({
+    title: "Almost done — complete your payment",
+    subtitle: `Transfer ${naira(order.totalAmount)} to confirm order #${escapeHtml(shortId)}`,
+    preheader: `Transfer ${naira(order.totalAmount)} to ${bank.bankName} ${bank.accountNumber} (${bank.accountName}), reference ${shortId}`,
+    content,
+  });
+}
+
+/** Short notification for the shop owner about a new order (paid, or awaiting a bank transfer). */
+function buildAdminOrderEmail(order, { awaitingTransfer = false } = {}) {
+  const shortId = String(order._id || "").slice(-8).toUpperCase();
+  const content = `
+    ${awaitingTransfer
+      ? `<p style="margin:0 0 6px;">A new order was placed with <b>bank transfer</b>. It is <b style="color:#b26a00;">awaiting payment</b> — look for <b>${naira(order.totalAmount)}</b> with reference <b>${escapeHtml(shortId)}</b>.</p>
+         <p style="margin:0 0 6px;">When the money arrives, open the order in the dashboard and click <b>Mark as paid</b> (the customer is emailed and stock is updated).</p>`
+      : `<p style="margin:0 0 6px;">A new order has been <b>paid</b> on the website.</p>`}
     ${order.deliveryFeePending ? `<p style="margin:0 0 6px;color:#b26a00;"><b>⚠ Delivery fee not paid yet</b> — contact the customer with a quote.</p>` : ""}
     <p style="margin:0;">Customer: <b>${escapeHtml(order.customerName || "")}</b> · ${escapeHtml(order.email || "")}${order.phone ? ` · ${escapeHtml(order.phone)}` : ""}</p>
     ${itemsTable(order)}
     ${totalsTable(order, "Total paid")}
     ${deliveryCard(order)}
     ${button(`${SITE}/adminDashboard.html`, "Open admin dashboard")}`;
-  return layout({ title: `New order #${shortId}`, subtitle: naira(order.totalAmount), preheader: `New paid order from ${order.customerName || "a customer"}`, content });
+  return layout({
+    title: awaitingTransfer ? `New order #${shortId} 🏦` : `New order #${shortId}`,
+    subtitle: awaitingTransfer ? `${naira(order.totalAmount)} · awaiting bank transfer` : naira(order.totalAmount),
+    preheader: awaitingTransfer ? `Bank-transfer order from ${order.customerName || "a customer"}: expect ${naira(order.totalAmount)}, ref ${shortId}` : `New paid order from ${order.customerName || "a customer"}`,
+    content,
+  });
 }
 
 /** Welcome email after registration. */
@@ -253,4 +299,4 @@ function buildStockAlertEmail(alerts, order) {
   });
 }
 
-module.exports = { buildOrderEmail, buildAdminOrderEmail, buildWelcomeEmail, buildStockAlertEmail, layout };
+module.exports = { buildOrderEmail, buildAdminOrderEmail, buildWelcomeEmail, buildStockAlertEmail, buildBankTransferEmail, layout };

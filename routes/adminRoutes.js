@@ -289,6 +289,15 @@ router.put("/orders/:id", protectAdmin, rejectBadId, async (req, res) => {
         break;
     }
 
+    // Admin just confirmed a bank transfer: tell the customer their payment arrived
+    // (unless this same update also moved the order further, e.g. straight to Shipped)
+    if (!wasPaid && order.paymentStatus === "paid" && (!status || status === "Pending" || status === "Confirmed")) {
+      subject = `✅ Payment received — order #${shortId}`;
+      header = "Payment received 💎";
+      subtitle = "Your order is confirmed";
+      message = `${hi}<p style="margin:0 0 10px;">We’ve received your payment of <b>₦${Number(order.totalAmount).toLocaleString("en-NG")}</b> for order <b>#${shortId}</b> — thank you! Our team is now preparing it and we’ll email you again when it’s ${pickup ? "ready for pickup" : "on its way"}.</p>`;
+    }
+
     sendMailSafe({
       to: recipient,
       subject,
